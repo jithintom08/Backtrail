@@ -1,14 +1,14 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
+    App, AppContext, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, PathPromptOptions, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, div, px,
-    relative, uniform_list,
+    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, div, hsla,
+    px, relative, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -16,18 +16,25 @@ use gpui_component::scroll::ScrollableElement;
 use gpui_component::select::{Select, SelectEvent, SelectItem, SelectState};
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, IndexPath, Sizable, StyledExt, Theme, ThemeMode,
-    h_flex, v_flex,
+    WindowExt, h_flex, v_flex,
 };
 use rustic_core::TreeId;
 
 use crate::config::{
     AppConfig, RepoConfig, format_options_text, parse_options_text, strip_quotes,
 };
+use crate::dashboard::{HealthStatus, RepoHealthSummary};
 use crate::rustic_service::{
     BrowserEntry, EntryKind, FullRepo, OpenedRepo, ProgressSnapshot, SharedProgress, SnapshotInfo,
     format_bytes, open_full_repository, open_repository_fast,
 };
 use crate::webdav::{WebDavHandle, start_webdav_server};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppTab {
+    Dashboard,
+    Browser,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackendKind {
@@ -162,12 +169,16 @@ struct RepoFormModal {
 }
 
 pub struct RusticGuiApp {
+    active_tab: AppTab,
     config: AppConfig,
+    repo_health: HashMap<String, RepoHealthSummary>,
     selected_repo_id: Option<String>,
     opened_repo: Option<Arc<OpenedRepo>>,
     repo_cache: HashMap<String, CachedRepo>,
 
     snapshots: Vec<SnapshotInfo>,
+    available_hosts: Vec<String>,
+    selected_host_filter: Option<String>,
     filtered_snapshot_indices: Vec<usize>,
     selected_snapshot_id: Option<String>,
     pending_snapshot: Option<SnapshotInfo>,
@@ -290,12 +301,17 @@ impl RusticGuiApp {
         };
 
         let is_dark = config.is_dark_theme();
-        Self {
+        let has_repos = !config.repositories.is_empty();
+        let mut app = Self {
+            active_tab: AppTab::Dashboard,
             config,
+            repo_health: HashMap::new(),
             selected_repo_id: None,
             opened_repo: None,
             repo_cache: HashMap::new(),
             snapshots: Vec::new(),
+            available_hosts: Vec::new(),
+            selected_host_filter: None,
             filtered_snapshot_indices: Vec::new(),
             selected_snapshot_id: None,
             pending_snapshot: None,
@@ -317,6 +333,73 @@ impl RusticGuiApp {
             is_dark,
             webdav: None,
             repo_modal: None,
+        };
+        if has_repos {
+            app.refresh_all_health(cx);
+        }
+        app
+    }
+
+    fn refresh_all_health(&mut self, cx: &mut Context<Self>) {
+        let repo_ids: Vec<String> = self
+            .config
+            .repositories
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        for id in repo_ids {
+            self.refresh_repo_health(id, cx);
+        }
+    }
+
+    fn refresh_repo_health(&mut self, repo_id: String, cx: &mut Context<Self>) {
+        let Some(cfg) = self
+            .config
+            .repositories
+            .iter()
+            .find(|r| r.id == repo_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        self.repo_health
+            .insert(repo_id.clone(), RepoHealthSummary::checking());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let unindexed = open_repository_fast(&cfg, SharedProgress::new())?;
+                    unindexed.list_snapshots()
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                let summary = match result {
+                    Ok(snaps) => RepoHealthSummary::from_snapshots(&snaps),
+                    Err(err) => RepoHealthSummary::failed(format!("{err:#}")),
+                };
+                app.repo_health.insert(repo_id, summary);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn update_available_hosts(&mut self) {
+        let mut hosts = BTreeSet::new();
+        for s in &self.snapshots {
+            if !s.hostname.is_empty() {
+                hosts.insert(s.hostname.clone());
+            }
+        }
+        self.available_hosts = hosts.into_iter().collect();
+        if let Some(ref selected) = self.selected_host_filter {
+            if !self.available_hosts.contains(selected) {
+                self.selected_host_filter = None;
+            }
         }
     }
 
@@ -327,15 +410,20 @@ impl RusticGuiApp {
             .value()
             .trim()
             .to_ascii_lowercase();
-        if query.is_empty() {
-            self.filtered_snapshot_indices = (0..self.snapshots.len()).collect();
-            return;
-        }
+        let host_filter = self.selected_host_filter.as_deref();
         self.filtered_snapshot_indices = self
             .snapshots
             .iter()
             .enumerate()
             .filter(|(_, s)| {
+                if let Some(host) = host_filter {
+                    if s.hostname != host {
+                        return false;
+                    }
+                }
+                if query.is_empty() {
+                    return true;
+                }
                 s.id.to_ascii_lowercase().contains(&query)
                     || s.hostname.to_ascii_lowercase().contains(&query)
                     || s.username.to_ascii_lowercase().contains(&query)
@@ -732,11 +820,15 @@ impl RusticGuiApp {
         }
 
         self.close_repo_modal(cx);
-        self.connect_repository(repo_id, true, cx);
+        self.refresh_repo_health(repo_id.clone(), cx);
+        if self.active_tab == AppTab::Browser {
+            self.connect_repository(repo_id, true, cx);
+        }
     }
 
     fn delete_repository(&mut self, repo_id: String, cx: &mut Context<Self>) {
         self.repo_cache.remove(&repo_id);
+        self.repo_health.remove(&repo_id);
         self.config.remove_repository(&repo_id);
         if let Err(err) = self.config.save() {
             self.error_message = Some(format!("Failed to save configuration: {err:#}"));
@@ -784,6 +876,8 @@ impl RusticGuiApp {
             self.selected_repo_id = Some(repo_id);
             self.opened_repo = Some(opened);
             self.snapshots = snapshots;
+            self.selected_host_filter = None;
+            self.update_available_hosts();
             self.recompute_snapshot_filter(cx);
             self.selected_snapshot_id = None;
             self.pending_snapshot = None;
@@ -875,7 +969,13 @@ impl RusticGuiApp {
                             }
                             let count = snapshots.len();
                             let first_snap = snapshots.first().cloned();
+                            app.repo_health.insert(
+                                repo_id.clone(),
+                                RepoHealthSummary::from_snapshots(&snapshots),
+                            );
                             app.snapshots = snapshots;
+                            app.selected_host_filter = None;
+                            app.update_available_hosts();
                             app.recompute_snapshot_filter(cx);
                             app.pending_snapshot = first_snap.clone();
                             app.selected_snapshot_id = first_snap.map(|s| s.id);
@@ -1503,6 +1603,80 @@ impl RusticGuiApp {
         .detach();
     }
 
+    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.repo_modal.is_some()
+            || self.active_tab != AppTab::Browser
+            || window.has_focused_input(cx)
+        {
+            return;
+        }
+
+        match event.keystroke.key.as_str() {
+            "backspace" => {
+                self.navigate_up(cx);
+            }
+            "down" => {
+                if self.filtered_entry_indices.is_empty() {
+                    return;
+                }
+                let next_row = match self.selected_entry_path.as_deref() {
+                    Some(cur) => self
+                        .filtered_entry_indices
+                        .iter()
+                        .position(|&i| self.entries.get(i).map(|e| e.full_path.as_str()) == Some(cur))
+                        .map(|p| (p + 1).min(self.filtered_entry_indices.len() - 1))
+                        .unwrap_or(0),
+                    None => 0,
+                };
+                if let Some(&entry_idx) = self.filtered_entry_indices.get(next_row) {
+                    if let Some(entry) = self.entries.get(entry_idx) {
+                        self.selected_entry_path = Some(entry.full_path.clone());
+                        self.entries_scroll_handle
+                            .scroll_to_item(next_row, ScrollStrategy::Center);
+                        cx.notify();
+                    }
+                }
+            }
+            "up" => {
+                if self.filtered_entry_indices.is_empty() {
+                    return;
+                }
+                let prev_row = match self.selected_entry_path.as_deref() {
+                    Some(cur) => self
+                        .filtered_entry_indices
+                        .iter()
+                        .position(|&i| self.entries.get(i).map(|e| e.full_path.as_str()) == Some(cur))
+                        .map(|p| p.saturating_sub(1))
+                        .unwrap_or(0),
+                    None => 0,
+                };
+                if let Some(&entry_idx) = self.filtered_entry_indices.get(prev_row) {
+                    if let Some(entry) = self.entries.get(entry_idx) {
+                        self.selected_entry_path = Some(entry.full_path.clone());
+                        self.entries_scroll_handle
+                            .scroll_to_item(prev_row, ScrollStrategy::Center);
+                        cx.notify();
+                    }
+                }
+            }
+            "enter" => {
+                let selected = self
+                    .selected_entry_path
+                    .as_deref()
+                    .and_then(|p| self.entries.iter().find(|e| e.full_path == p))
+                    .cloned();
+                if let Some(entry) = selected {
+                    if entry.kind == EntryKind::Directory {
+                        self.navigate_into_entry(&entry, cx);
+                    } else if entry.kind == EntryKind::File {
+                        self.open_selected_file(entry, cx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().colors;
         let active_repo_name = self
@@ -1569,15 +1743,52 @@ impl RusticGuiApp {
                                     .child("Rustic GUI"),
                             )
                             .child(
-                                div()
-                                    .px_2()
-                                    .py(px(2.0))
+                                h_flex()
+                                    .p(px(2.0))
+                                    .gap_1()
                                     .rounded_md()
                                     .bg(theme.secondary)
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(active_repo_name),
+                                    .child(
+                                        Button::new("tab-dashboard")
+                                            .xsmall()
+                                            .label("Dashboard")
+                                            .when(self.active_tab == AppTab::Dashboard, |b| {
+                                                b.primary()
+                                            })
+                                            .when(self.active_tab != AppTab::Dashboard, |b| {
+                                                b.ghost()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.active_tab = AppTab::Dashboard;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("tab-browser")
+                                            .xsmall()
+                                            .label("Browser")
+                                            .when(self.active_tab == AppTab::Browser, |b| {
+                                                b.primary()
+                                            })
+                                            .when(self.active_tab != AppTab::Browser, |b| b.ghost())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.active_tab = AppTab::Browser;
+                                                cx.notify();
+                                            })),
+                                    ),
                             )
+                            .when(self.active_tab == AppTab::Browser, |el| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_md()
+                                        .bg(theme.secondary)
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(active_repo_name),
+                                )
+                            })
                             .when_some(progress_text, |el, msg| {
                                 el.child(
                                     div()
@@ -1943,11 +2154,51 @@ impl RusticGuiApp {
                     ),
             )
             .child(
-                div()
+                v_flex()
                     .p_2()
+                    .gap_2()
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(Input::new(&self.snapshot_filter_input).small().cleanable(true)),
+                    .child(Input::new(&self.snapshot_filter_input).small().cleanable(true))
+                    .when(self.available_hosts.len() > 1, |el| {
+                        let hosts = self.available_hosts.clone();
+                        let selected = self.selected_host_filter.clone();
+                        el.child(
+                            h_flex()
+                                .gap_1()
+                                .flex_wrap()
+                                .child(
+                                    Button::new("host-all")
+                                        .xsmall()
+                                        .label("All Hosts")
+                                        .when(selected.is_none(), |b| b.primary())
+                                        .when(selected.is_some(), |b| b.ghost())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.selected_host_filter = None;
+                                            this.recompute_snapshot_filter(cx);
+                                            this.snapshots_scroll_handle
+                                                .scroll_to_item(0, ScrollStrategy::Top);
+                                            cx.notify();
+                                        })),
+                                )
+                                .children(hosts.into_iter().enumerate().map(|(i, host)| {
+                                    let is_sel = selected.as_deref() == Some(host.as_str());
+                                    let host_click = host.clone();
+                                    Button::new(SharedString::from(format!("host-{i}")))
+                                        .xsmall()
+                                        .label(host)
+                                        .when(is_sel, |b| b.primary())
+                                        .when(!is_sel, |b| b.ghost())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.selected_host_filter = Some(host_click.clone());
+                                            this.recompute_snapshot_filter(cx);
+                                            this.snapshots_scroll_handle
+                                                .scroll_to_item(0, ScrollStrategy::Top);
+                                            cx.notify();
+                                        }))
+                                })),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -2023,6 +2274,13 @@ impl RusticGuiApp {
                                             } else {
                                                 Some(snap.tags.join(", "))
                                             };
+                                            let delta_badge = match (snap.files_new, snap.files_changed) {
+                                                (Some(n), Some(c)) if n > 0 || c > 0 => {
+                                                    Some(format!("+{n} ~{c}"))
+                                                }
+                                                _ => None,
+                                            };
+                                            let err_count = snap.error_count;
 
                                             cards.push(
                                                 div()
@@ -2139,16 +2397,61 @@ impl RusticGuiApp {
                                                                         },
                                                                     ),
                                                             )
-                                                            .when_some(tags_text, |el, t| {
-                                                                el.child(
-                                                                    div()
-                                                                        .mt(px(2.0))
-                                                                        .text_xs()
-                                                                        .text_color(theme.primary)
-                                                                        .truncate()
-                                                                        .child(format!("#{t}")),
-                                                                )
-                                                            }),
+                                                            .child(
+                                                                h_flex()
+                                                                    .mt(px(2.0))
+                                                                    .justify_between()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .text_xs()
+                                                                            .text_color(theme.primary)
+                                                                            .truncate()
+                                                                            .child(
+                                                                                tags_text
+                                                                                    .map(|t| format!("#{t}"))
+                                                                                    .unwrap_or_default(),
+                                                                            ),
+                                                                    )
+                                                                    .when_some(
+                                                                        delta_badge,
+                                                                        |el, d| {
+                                                                            el.child(
+                                                                                div()
+                                                                                    .flex_shrink_0()
+                                                                                    .px(px(4.0))
+                                                                                    .rounded_sm()
+                                                                                    .bg(theme.secondary)
+                                                                                    .text_xs()
+                                                                                    .text_color(
+                                                                                        theme
+                                                                                            .muted_foreground,
+                                                                                    )
+                                                                                    .child(d),
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                    .when(err_count > 0, |el| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .flex_shrink_0()
+                                                                                .px(px(4.0))
+                                                                                .rounded_sm()
+                                                                                .bg(theme.danger)
+                                                                                .text_xs()
+                                                                                .text_color(
+                                                                                    theme
+                                                                                        .danger_foreground,
+                                                                                )
+                                                                                .child(format!(
+                                                                                    "!{err_count}"
+                                                                                )),
+                                                                        )
+                                                                    }),
+                                                            ),
                                                     ),
                                             );
                                         }
@@ -2536,6 +2839,445 @@ impl RusticGuiApp {
             )
     }
 
+    fn render_dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().colors;
+        let repos = self.config.repositories.clone();
+
+        let mut healthy_count = 0usize;
+        let mut attention_count = 0usize;
+        let mut total_snapshots = 0usize;
+        for repo in &repos {
+            if let Some(h) = self.repo_health.get(&repo.id) {
+                total_snapshots += h.snapshot_count;
+                match h.status {
+                    HealthStatus::Healthy => healthy_count += 1,
+                    HealthStatus::Warning | HealthStatus::Stale | HealthStatus::Error => {
+                        attention_count += 1
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let green = hsla(0.39, 0.72, 0.42, 1.0);
+        let amber = hsla(0.10, 0.85, 0.48, 1.0);
+        let red = hsla(0.0, 0.75, 0.52, 1.0);
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .bg(theme.background)
+            .overflow_y_scrollbar()
+            .p_6()
+            .gap_5()
+            // Dashboard Header + Refresh All
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child("Backup Health Overview"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Index-free quick monitoring across all configured backup locations"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("dash-refresh-all")
+                                    .small()
+                                    .ghost()
+                                    .label("Refresh All")
+                                    .disabled(repos.is_empty())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_all_health(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("dash-add-loc")
+                                    .small()
+                                    .primary()
+                                    .label("+ Add Location")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_repo_modal(None, window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // KPI Summary Strip
+            .child(
+                h_flex()
+                    .gap_4()
+                    .flex_wrap()
+                    .child(render_kpi_card(
+                        "Backup Locations",
+                        format!("{}", repos.len()),
+                        theme.foreground,
+                        theme.sidebar,
+                        theme.border,
+                        theme.muted_foreground,
+                    ))
+                    .child(render_kpi_card(
+                        "Healthy (< 24h)",
+                        format!("{healthy_count}"),
+                        green,
+                        theme.sidebar,
+                        theme.border,
+                        theme.muted_foreground,
+                    ))
+                    .child(render_kpi_card(
+                        "Needs Attention",
+                        format!("{attention_count}"),
+                        if attention_count > 0 { amber } else { theme.muted_foreground },
+                        theme.sidebar,
+                        theme.border,
+                        theme.muted_foreground,
+                    ))
+                    .child(render_kpi_card(
+                        "Total Snapshots",
+                        format!("{total_snapshots}"),
+                        theme.primary,
+                        theme.sidebar,
+                        theme.border,
+                        theme.muted_foreground,
+                    )),
+            )
+            // Location Health Cards Grid
+            .child(if repos.is_empty() {
+                v_flex()
+                    .p_8()
+                    .gap_3()
+                    .items_center()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.sidebar)
+                    .child(
+                        div()
+                            .text_base()
+                            .font_medium()
+                            .text_color(theme.foreground)
+                            .child("No backup locations configured yet"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("Add a Local, Backblaze B2, S3, REST, or Rclone repository to monitor its backup health."),
+                    )
+                    .child(
+                        Button::new("dash-empty-add")
+                            .primary()
+                            .label("+ Add First Backup Location")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_repo_modal(None, window, cx);
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .gap_4()
+                    .flex_wrap()
+                    .items_start()
+                    .children(repos.into_iter().map(|repo| {
+                        let health = self
+                            .repo_health
+                            .get(&repo.id)
+                            .cloned()
+                            .unwrap_or_default();
+
+                        let (dot_color, status_label) = match health.status {
+                            HealthStatus::Healthy => (green, format!("Healthy • {}", health.last_backup_age)),
+                            HealthStatus::Warning => (amber, format!("Aging • {}", health.last_backup_age)),
+                            HealthStatus::Stale => (red, format!("Stale • {}", health.last_backup_age)),
+                            HealthStatus::Error => (red, "Connection Error".to_string()),
+                            HealthStatus::Checking => (theme.primary, "Checking...".to_string()),
+                            HealthStatus::Unchecked => (theme.muted_foreground, "Not checked".to_string()),
+                        };
+
+                        let subtitle = repo
+                            .options
+                            .get("bucket")
+                            .map(|b| format!("{}/{}", repo.repository, b))
+                            .unwrap_or_else(|| repo.repository.clone());
+
+                        let max_day = health
+                            .daily_activity_14d
+                            .iter()
+                            .copied()
+                            .max()
+                            .unwrap_or(1)
+                            .max(1);
+
+                        let repo_id_browse = repo.id.clone();
+                        let repo_id_refresh = repo.id.clone();
+                        let repo_for_edit = repo.clone();
+
+                        v_flex()
+                            .w(px(370.0))
+                            .p_4()
+                            .gap_3()
+                            .rounded_lg()
+                            .bg(theme.sidebar)
+                            .border_1()
+                            .border_color(theme.border)
+                            // Card Title + Status Pill
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_semibold()
+                                                    .text_color(theme.foreground)
+                                                    .truncate()
+                                                    .child(repo.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded_sm()
+                                                    .bg(theme.secondary)
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(repo.backend_badge()),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_1()
+                                            .items_center()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded_full()
+                                            .bg(theme.background)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .child(
+                                                div()
+                                                    .w(px(8.0))
+                                                    .h(px(8.0))
+                                                    .rounded_full()
+                                                    .bg(dot_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(theme.foreground)
+                                                    .child(status_label),
+                                            ),
+                                    ),
+                            )
+                            // Subtitle
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(subtitle),
+                            )
+                            // Error detail if any
+                            .when_some(health.error_detail.clone(), |el, err| {
+                                el.child(
+                                    div()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(theme.danger)
+                                        .text_xs()
+                                        .text_color(theme.danger_foreground)
+                                        .max_h(px(56.0))
+                                        .overflow_hidden()
+                                        .child(err),
+                                )
+                            })
+                            // 3 Metric Boxes
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(render_mini_metric(
+                                        "Snapshots",
+                                        format!("{}", health.snapshot_count),
+                                        theme.background,
+                                        theme.border,
+                                        theme.foreground,
+                                        theme.muted_foreground,
+                                    ))
+                                    .child(render_mini_metric(
+                                        "Latest Size",
+                                        health.latest_size_display.clone(),
+                                        theme.background,
+                                        theme.border,
+                                        theme.foreground,
+                                        theme.muted_foreground,
+                                    ))
+                                    .child(render_mini_metric(
+                                        "Hosts",
+                                        format!("{}", health.host_count),
+                                        theme.background,
+                                        theme.border,
+                                        theme.foreground,
+                                        theme.muted_foreground,
+                                    )),
+                            )
+                            // Latest Delta & Timestamp
+                            .child(
+                                v_flex()
+                                    .gap(px(2.0))
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Last snapshot")
+                                            .child(health.last_backup_time.clone()),
+                                    )
+                                    .when_some(health.latest_delta_display.clone(), |el, delta| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(delta),
+                                        )
+                                    })
+                                    .when(health.latest_error_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(red)
+                                                .child(format!(
+                                                    "Warning: {} file read error(s) in latest backup",
+                                                    health.latest_error_count
+                                                )),
+                                        )
+                                    }),
+                            )
+                            // 14-Day Activity Sparkline
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("14-day activity")
+                                            .child("Today"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .h(px(28.0))
+                                            .gap(px(3.0))
+                                            .items_end()
+                                            .children(health.daily_activity_14d.iter().map(|&cnt| {
+                                                let frac = if cnt == 0 {
+                                                    0.15
+                                                } else {
+                                                    (0.3 + 0.7 * (cnt as f32 / max_day as f32))
+                                                        .clamp(0.3, 1.0)
+                                                };
+                                                div()
+                                                    .flex_1()
+                                                    .h(relative(frac))
+                                                    .rounded_sm()
+                                                    .bg(if cnt > 0 { green } else { theme.secondary })
+                                            })),
+                                    ),
+                            )
+                            // Card Footer Actions
+                            .child(
+                                h_flex()
+                                    .pt_1()
+                                    .justify_between()
+                                    .items_center()
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "dash-ref-{}",
+                                                    repo.id
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Refresh")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.refresh_repo_health(
+                                                        repo_id_refresh.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "dash-edit-{}",
+                                                    repo.id
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Edit")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.open_repo_modal(
+                                                            Some(&repo_for_edit),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "dash-browse-{}",
+                                            repo.id
+                                        )))
+                                        .small()
+                                        .primary()
+                                        .icon(IconName::FolderOpen)
+                                        .label("Browse")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.active_tab = AppTab::Browser;
+                                            this.connect_repository(
+                                                repo_id_browse.clone(),
+                                                false,
+                                                cx,
+                                            );
+                                        })),
+                                    ),
+                            )
+                    }))
+                    .into_any_element()
+            })
+    }
+
     fn render_repo_modal(&self, modal: &RepoFormModal, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().colors;
         let title = if modal.editing_id.is_some() {
@@ -2779,6 +3521,9 @@ impl Render for RusticGuiApp {
             .flex_col()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                this.handle_key_down(event, window, cx);
+            }))
             .child(self.render_header(cx))
             .when_some(self.error_message.clone(), |el, err| {
                 el.child(
@@ -2811,17 +3556,74 @@ impl Render for RusticGuiApp {
                         ),
                 )
             })
-            .child(
-                h_flex()
+            .child(match self.active_tab {
+                AppTab::Dashboard => self.render_dashboard(cx).into_any_element(),
+                AppTab::Browser => h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .child(self.render_locations_sidebar(cx))
                     .child(self.render_snapshots_pane(cx))
-                    .child(self.render_browser_pane(cx)),
-            )
+                    .child(self.render_browser_pane(cx))
+                    .into_any_element(),
+            })
             .when_some(self.repo_modal.clone(), |el, modal| {
                 el.child(self.render_repo_modal(&modal, cx))
             })
     }
+}
+
+fn render_kpi_card(
+    label: &str,
+    value: String,
+    value_color: gpui::Hsla,
+    bg: gpui::Hsla,
+    border: gpui::Hsla,
+    muted: gpui::Hsla,
+) -> impl IntoElement {
+    v_flex()
+        .min_w(px(170.0))
+        .flex_1()
+        .p_4()
+        .gap_1()
+        .rounded_lg()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .child(div().text_xs().text_color(muted).child(label.to_string()))
+        .child(
+            div()
+                .text_xl()
+                .font_semibold()
+                .text_color(value_color)
+                .child(value),
+        )
+}
+
+fn render_mini_metric(
+    label: &str,
+    value: String,
+    bg: gpui::Hsla,
+    border: gpui::Hsla,
+    fg: gpui::Hsla,
+    muted: gpui::Hsla,
+) -> impl IntoElement {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .px_2()
+        .py(px(6.0))
+        .rounded_md()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .child(div().text_xs().text_color(muted).child(label.to_string()))
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .text_color(fg)
+                .truncate()
+                .child(value),
+        )
 }

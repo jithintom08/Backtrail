@@ -2,6 +2,7 @@
 
 mod assets;
 mod config;
+mod dashboard;
 mod rustic_service;
 mod ui;
 mod webdav;

@@ -140,6 +140,7 @@ pub struct SnapshotInfo {
     pub short_id: String,
     pub tree_id: TreeId,
     pub time_display: String,
+    pub timestamp_secs: i64,
     pub hostname: String,
     pub username: String,
     pub label: String,
@@ -147,6 +148,10 @@ pub struct SnapshotInfo {
     pub tags: Vec<String>,
     pub total_files: Option<u64>,
     pub total_bytes: Option<u64>,
+    pub files_new: Option<u64>,
+    pub files_changed: Option<u64>,
+    pub data_added_packed: Option<u64>,
+    pub error_count: u64,
 }
 
 /// Type of a node inside a snapshot directory tree.
@@ -380,12 +385,21 @@ impl OpenedRepo {
 fn snapshot_to_info(snap: SnapshotFile) -> SnapshotInfo {
     let id = snap.id.to_string();
     let short_id = id.chars().take(8).collect();
+    let timestamp_secs = snap.time.timestamp().as_second();
     let time_display = snap.time.strftime("%Y-%m-%d %H:%M:%S").to_string();
 
-    let (total_files, total_bytes) = match snap.summary {
-        Some(ref s) => (Some(s.total_files_processed), Some(s.total_bytes_processed)),
-        None => (None, None),
-    };
+    let (total_files, total_bytes, files_new, files_changed, data_added_packed, error_count) =
+        match snap.summary {
+            Some(ref s) => (
+                Some(s.total_files_processed),
+                Some(s.total_bytes_processed),
+                Some(s.files_new),
+                Some(s.files_changed),
+                Some(s.data_added_packed),
+                s.error_count,
+            ),
+            None => (None, None, None, None, None, 0),
+        };
 
     let paths: Vec<String> = snap.paths.iter().cloned().collect();
     let tags: Vec<String> = snap.tags.iter().cloned().collect();
@@ -395,6 +409,7 @@ fn snapshot_to_info(snap: SnapshotFile) -> SnapshotInfo {
         short_id,
         tree_id: snap.tree,
         time_display,
+        timestamp_secs,
         hostname: snap.hostname,
         username: snap.username,
         label: snap.label,
@@ -402,7 +417,43 @@ fn snapshot_to_info(snap: SnapshotFile) -> SnapshotInfo {
         tags,
         total_files,
         total_bytes,
+        files_new,
+        files_changed,
+        data_added_packed,
+        error_count,
     }
+}
+
+/// Formats a Unix timestamp as a concise human-readable relative age (e.g. `"2h ago"`, `"3d ago"`).
+pub fn format_relative_age(timestamp_secs: i64) -> String {
+    let now = chrono::Utc::now().timestamp();
+    let diff = (now - timestamp_secs).max(0);
+    if diff < 60 {
+        "just now".to_string()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
+}
+
+/// Computes snapshot counts for each of the last `days` calendar days (oldest -> today).
+pub fn compute_daily_activity(snapshots: &[SnapshotInfo], days: usize) -> Vec<u32> {
+    let mut counts = vec![0u32; days];
+    let today = chrono::Local::now().date_naive();
+    for snap in snapshots {
+        if let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(snap.timestamp_secs, 0) {
+            let local_date = dt.with_timezone(&chrono::Local).date_naive();
+            let days_ago = (today - local_date).num_days();
+            if days_ago >= 0 && (days_ago as usize) < days {
+                let idx = days - 1 - (days_ago as usize);
+                counts[idx] = counts[idx].saturating_add(1);
+            }
+        }
+    }
+    counts
 }
 
 fn node_to_entry(node: Node, parent_path: &str) -> BrowserEntry {
