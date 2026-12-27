@@ -11,7 +11,7 @@ categories = ["gui", "command-line-utilities"]
 
 [dependencies]
 gpui = "0.2"
-gpui-component = "0.5"
+gpui-component = "1.1"
 rustic_core = "0.15"
 rustic_backend = "0.9"
 serde = { version = "1", features = ["derive"] }
