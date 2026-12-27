@@ -307,7 +307,7 @@ fn handle_connection(stream: TcpStream, repo: &FullRepo, vfs: &Vfs) -> Result<()
                 &mut writer,
                 "403 Forbidden",
                 "text/plain",
-                b"Read-only rustic snapshot WebDAV server",
+                b"Read-only Backtrail snapshot WebDAV server",
             )?;
         }
         _ => {
@@ -423,7 +423,7 @@ fn handle_get_or_head(
 
     if node.is_dir() {
         let mut html = format!(
-            "<!doctype html><html><head><meta charset='utf-8'><title>Rustic WebDAV /{}</title>\
+            "<!doctype html><html><head><meta charset='utf-8'><title>Backtrail WebDAV /{}</title>\
             <style>body{{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;}}\
             a{{text-decoration:none;color:#0969da;}}a:hover{{text-decoration:underline;}}\
             li{{padding:4px 0;}}</style></head><body><h2>/{}</h2><ul>",

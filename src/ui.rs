@@ -8,7 +8,7 @@ use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, PathPromptOptions, Render, ScrollStrategy, SharedString,
     StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, div, hsla,
-    px, relative, uniform_list,
+    img, px, relative, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -1941,11 +1941,17 @@ impl RusticGuiApp {
                             .items_center()
                             .min_w_0()
                             .child(
-                                div()
-                                    .font_semibold()
-                                    .text_sm()
-                                    .text_color(theme.foreground)
-                                    .child("Rustic GUI"),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(img("backtrail.png").size(px(22.0)).rounded_sm())
+                                    .child(
+                                        div()
+                                            .font_semibold()
+                                            .text_sm()
+                                            .text_color(theme.foreground)
+                                            .child("Backtrail"),
+                                    ),
                             )
                             .child(
                                 h_flex()
@@ -3697,7 +3703,6 @@ impl RusticGuiApp {
             return div().into_any_element();
         };
 
-        let green = hsla(0.39, 0.72, 0.42, 1.0);
         let amber = hsla(0.10, 0.85, 0.48, 1.0);
         let red = hsla(0.0, 0.75, 0.52, 1.0);
 

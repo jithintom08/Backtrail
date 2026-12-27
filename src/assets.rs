@@ -7,6 +7,12 @@ pub struct RusticAssets;
 
 impl AssetSource for RusticAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == "backtrail.png" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/backtrail.png"
+            ))));
+        }
+
         let svg: Option<&'static str> = match path {
             "icons/folder.svg" | "icons/folder-closed.svg" => Some(
                 r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>"#,

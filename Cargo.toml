@@ -1,8 +1,8 @@
 [package]
-name = "rustic-gui"
+name = "backtrail"
 version = "0.1.0"
 edition = "2024"
-description = "A native GPUI desktop interface for browsing and managing restic/rustic backup repositories"
+description = "Backtrail — a native GPUI desktop interface for monitoring, browsing, comparing, and mounting restic/rustic backup repositories"
 license = "MIT"
 
 [dependencies]

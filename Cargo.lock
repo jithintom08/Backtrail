@@ -609,6 +609,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "backtrail"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "directories",
+ "gpui",
+ "gpui-component",
+ "keyring",
+ "percent-encoding",
+ "rustic_backend",
+ "rustic_core",
+ "serde",
+ "toml 0.8.23",
+ "uuid",
+]
+
+[[package]]
 name = "base16ct"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7619,24 +7637,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
-]
-
-[[package]]
-name = "rustic-gui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "directories",
- "gpui",
- "gpui-component",
- "keyring",
- "percent-encoding",
- "rustic_backend",
- "rustic_core",
- "serde",
- "toml 0.8.23",
- "uuid",
 ]
 
 [[package]]

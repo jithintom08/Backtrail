@@ -7,7 +7,9 @@ mod rustic_service;
 mod ui;
 mod webdav;
 
-use gpui::{AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+};
 use gpui_component::{Root, Theme, ThemeMode};
 
 use crate::assets::RusticAssets;
@@ -37,6 +39,10 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Backtrail".into()),
+                ..Default::default()
+            }),
             ..Default::default()
         };
 
@@ -44,7 +50,7 @@ fn main() {
             let view = cx.new(|cx| RusticGuiApp::new(window, cx));
             cx.new(|cx| Root::new(view, window, cx))
         })
-        .expect("Failed to open Rustic GUI window");
+        .expect("Failed to open Backtrail window");
 
         cx.activate(true);
     });

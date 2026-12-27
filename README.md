@@ -1,4 +1,8 @@
-# Rustic GUI
+<p align="center">
+  <img src="assets/backtrail.png" alt="Backtrail logo" width="96" />
+</p>
+
+<h1 align="center">Backtrail</h1>
 
 A fast, native desktop GUI for monitoring, browsing, comparing, and mounting **restic / rustic** backup repositories — built in pure Rust with **`rustic_core`**, **`rustic_backend`**, **GPUI**, and **`gpui-component`**.
 
@@ -83,11 +87,11 @@ cargo test
 cargo build --release
 
 # Launch
-.\target\release\rustic-gui.exe
+.\target\release\backtrail.exe
 ```
 
 ### Free Windows Builds with GitHub Actions
-The repository includes [`.github/workflows/windows-build.yml`](.github/workflows/windows-build.yml), which builds `rustic-gui-windows-x86_64.zip` on `windows-latest` runners automatically:
+The repository includes [`.github/workflows/windows-build.yml`](.github/workflows/windows-build.yml), which builds `backtrail-windows-x86_64.zip` on `windows-latest` runners automatically:
 - Every push to `main`/`master` or pull request uploads a downloadable artifact in the **Actions** tab.
 - Pushing a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) creates a **GitHub Release** with the zip attached.
 
