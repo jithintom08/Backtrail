@@ -1944,7 +1944,8 @@ impl RusticGuiApp {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(img("backtrail.png").size(px(22.0)).rounded_sm())
+                                    .flex_shrink_0()
+                                    .child(img("backtrail.png").size(px(24.0)).flex_shrink_0())
                                     .child(
                                         div()
                                             .font_semibold()
