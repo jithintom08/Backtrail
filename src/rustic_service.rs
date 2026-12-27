@@ -1,20 +1,134 @@
 use std::cmp::Ordering;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use rustic_backend::BackendOptions;
 use rustic_core::repofile::{Node, NodeType, SnapshotFile};
 use rustic_core::{
-    CredentialOptions, Credentials, IndexedIdsStatus, Repository, RepositoryOptions, TreeId,
+    CredentialOptions, Credentials, IndexedFullStatus, IndexedIdsStatus, LocalDestination,
+    LsOptions, OpenStatus, Progress, ProgressBars, ProgressType, Repository, RepositoryOptions,
+    RestoreOptions, RusticProgress, TreeId,
 };
 
 use crate::config::RepoConfig;
+
+/// Snapshot of current `rustic_core` background operation progress for the UI.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProgressSnapshot {
+    pub active: bool,
+    pub title: String,
+    pub current: u64,
+    pub total: Option<u64>,
+    pub is_bytes: bool,
+}
+
+/// Thread-safe progress receiver implementing `rustic_core::ProgressBars`.
+#[derive(Clone, Debug, Default)]
+pub struct SharedProgress(Arc<Mutex<ProgressSnapshot>>);
+
+impl SharedProgress {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn snapshot(&self) -> ProgressSnapshot {
+        self.0
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_manual(&self, title: impl Into<String>) {
+        if let Ok(mut g) = self.0.lock() {
+            g.active = true;
+            g.title = title.into();
+            g.current = 0;
+            g.total = None;
+            g.is_bytes = false;
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut g) = self.0.lock() {
+            g.active = false;
+            g.title.clear();
+            g.current = 0;
+            g.total = None;
+            g.is_bytes = false;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct GuiProgressHandle {
+    state: Arc<Mutex<ProgressSnapshot>>,
+}
+
+impl RusticProgress for GuiProgressHandle {
+    fn is_hidden(&self) -> bool {
+        false
+    }
+
+    fn set_length(&self, len: u64) {
+        if let Ok(mut g) = self.state.lock() {
+            g.total = if len > 0 { Some(len) } else { None };
+        }
+    }
+
+    fn set_title(&self, title: &str) {
+        if let Ok(mut g) = self.state.lock() {
+            if !title.is_empty() {
+                g.title = title.to_string();
+            }
+        }
+    }
+
+    fn inc(&self, inc: u64) {
+        if let Ok(mut g) = self.state.lock() {
+            g.current = g.current.saturating_add(inc);
+        }
+    }
+
+    fn finish(&self) {
+        if let Ok(mut g) = self.state.lock() {
+            if let Some(total) = g.total {
+                g.current = total;
+            }
+        }
+    }
+}
+
+impl ProgressBars for SharedProgress {
+    fn progress(&self, progress_type: ProgressType, prefix: &str) -> Progress {
+        if let Ok(mut g) = self.0.lock() {
+            g.active = true;
+            if !prefix.is_empty() {
+                g.title = prefix.to_string();
+            }
+            g.current = 0;
+            g.total = None;
+            g.is_bytes = matches!(progress_type, ProgressType::Bytes);
+        }
+        Progress::new(GuiProgressHandle {
+            state: self.0.clone(),
+        })
+    }
+}
+
+/// An opened (not yet tree-indexed) repository handle — enough to list snapshots fast.
+pub struct UnindexedRepo {
+    pub repo_id: String,
+    pub repo_name: String,
+    inner: Repository<OpenStatus>,
+}
 
 /// An opened, tree-indexed rustic/restic repository handle.
 #[derive(Clone)]
 pub struct OpenedRepo {
     pub repo_id: String,
+    #[allow(dead_code)]
     pub repo_name: String,
     inner: Arc<Repository<IndexedIdsStatus>>,
 }
@@ -26,13 +140,11 @@ pub struct SnapshotInfo {
     pub short_id: String,
     pub tree_id: TreeId,
     pub time_display: String,
-    pub timestamp_secs: i64,
     pub hostname: String,
     pub username: String,
     pub label: String,
     pub paths: Vec<String>,
     pub tags: Vec<String>,
-    pub description: Option<String>,
     pub total_files: Option<u64>,
     pub total_bytes: Option<u64>,
 }
@@ -61,8 +173,8 @@ pub struct BrowserEntry {
     pub subtree: Option<TreeId>,
 }
 
-/// Opens and tree-indexes a repository using `rustic_core` and `rustic_backend`.
-pub fn open_repository(cfg: &RepoConfig) -> Result<OpenedRepo> {
+/// Phase 1 (fast): Opens a repository without downloading the tree index yet.
+pub fn open_repository_fast(cfg: &RepoConfig, progress: SharedProgress) -> Result<UnindexedRepo> {
     let mut backend_opts = BackendOptions::default().repository(cfg.repository.clone());
     if !cfg.options.is_empty() {
         backend_opts = backend_opts.options(cfg.options.clone());
@@ -89,23 +201,135 @@ pub fn open_repository(cfg: &RepoConfig) -> Result<OpenedRepo> {
         .context("Failed to resolve repository credentials")?
         .context("No password or password file configured for this repository")?;
 
+    // Uses rustic's persistent local disk cache by default (`no_cache: false`)
     let repo_opts = RepositoryOptions::default();
-    let repo = Repository::new(&repo_opts, &backends)
+    let repo = Repository::new_with_progress(&repo_opts, &backends, progress)
         .context("Failed to create repository handle")?
         .open(&credentials)
-        .context("Failed to open repository (check path and password)")?
-        .to_indexed_ids()
-        .context("Failed to index repository trees")?;
+        .context("Failed to open repository (check path and password)")?;
 
-    Ok(OpenedRepo {
+    Ok(UnindexedRepo {
         repo_id: cfg.id.clone(),
         repo_name: cfg.name.clone(),
-        inner: Arc::new(repo),
+        inner: repo,
     })
+}
+
+impl UnindexedRepo {
+    /// Lists all snapshots in the repository without needing the tree index.
+    pub fn list_snapshots(&self) -> Result<Vec<SnapshotInfo>> {
+        let mut snaps = self
+            .inner
+            .get_all_snapshots()
+            .context("Failed to read snapshots from repository")?;
+
+        snaps.sort_by(|a, b| b.time.cmp(&a.time));
+
+        Ok(snaps.into_iter().map(snapshot_to_info).collect())
+    }
+
+    /// Phase 2: Downloads/loads the tree index so snapshot directories can be browsed.
+    pub fn into_indexed(self) -> Result<OpenedRepo> {
+        let indexed = self
+            .inner
+            .to_indexed_ids()
+            .context("Failed to index repository trees")?;
+
+        Ok(OpenedRepo {
+            repo_id: self.repo_id,
+            repo_name: self.repo_name,
+            inner: Arc::new(indexed),
+        })
+    }
+}
+
+/// An opened, fully data-indexed repository handle used for opening/restoring files & folders.
+#[derive(Clone)]
+pub struct FullRepo {
+    inner: Arc<Repository<IndexedFullStatus>>,
+}
+
+/// Lazily opens a fully indexed repository for file extraction and directory restore.
+pub fn open_full_repository(cfg: &RepoConfig, progress: SharedProgress) -> Result<FullRepo> {
+    let unindexed = open_repository_fast(cfg, progress)?;
+    let full = unindexed
+        .inner
+        .to_indexed()
+        .context("Failed to build full data index for restore")?;
+    Ok(FullRepo {
+        inner: Arc::new(full),
+    })
+}
+
+impl FullRepo {
+    /// Extracts a single regular file from `root_tree` at `repo_path` to `dest_file`.
+    pub fn extract_file(
+        &self,
+        root_tree: TreeId,
+        repo_path: &str,
+        dest_file: &Path,
+    ) -> Result<PathBuf> {
+        let rel = repo_path.trim_start_matches('/');
+        let node = self
+            .inner
+            .node_from_path(root_tree, Path::new(rel))
+            .with_context(|| format!("Could not locate '{repo_path}' in snapshot"))?;
+
+        if let Some(parent) = dest_file.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create destination folder {}", parent.display())
+            })?;
+        }
+        let mut out = File::create(dest_file)
+            .with_context(|| format!("Failed to create file {}", dest_file.display()))?;
+        self.inner
+            .dump(&node, &mut out)
+            .with_context(|| format!("Failed to extract '{repo_path}'"))?;
+        Ok(dest_file.to_path_buf())
+    }
+
+    /// Restores a directory (or entire snapshot root when `repo_path` is `"/"` or empty) to `dest_dir`.
+    pub fn restore_directory(
+        &self,
+        root_tree: TreeId,
+        repo_path: &str,
+        dest_dir: &Path,
+    ) -> Result<PathBuf> {
+        let rel = repo_path.trim_start_matches('/');
+        let node = self
+            .inner
+            .node_from_path(root_tree, Path::new(rel))
+            .with_context(|| format!("Could not locate directory '{repo_path}' in snapshot"))?;
+
+        let dest_str = dest_dir.to_string_lossy().to_string();
+        let dest = LocalDestination::new(&dest_str, true, false)
+            .with_context(|| format!("Failed to prepare destination {}", dest_dir.display()))?;
+        let opts = RestoreOptions::default();
+        let ls = self
+            .inner
+            .ls(&node, &LsOptions::default())
+            .with_context(|| format!("Failed to stream directory '{repo_path}'"))?;
+        let plan = self
+            .inner
+            .prepare_restore(&opts, ls.clone(), &dest, false)
+            .context("Failed to prepare restore plan")?;
+        self.inner
+            .restore(plan, &opts, ls, &dest)
+            .context("Failed to restore directory contents")?;
+
+        Ok(dest_dir.to_path_buf())
+    }
+}
+
+/// Convenience helper for opening and indexing in one step (used in tests).
+#[cfg(test)]
+pub fn open_repository(cfg: &RepoConfig) -> Result<OpenedRepo> {
+    open_repository_fast(cfg, SharedProgress::new())?.into_indexed()
 }
 
 impl OpenedRepo {
     /// Lists all snapshots in the repository, sorted newest-first.
+    #[cfg(test)]
     pub fn list_snapshots(&self) -> Result<Vec<SnapshotInfo>> {
         let mut snaps = self
             .inner
@@ -152,7 +376,6 @@ impl OpenedRepo {
 fn snapshot_to_info(snap: SnapshotFile) -> SnapshotInfo {
     let id = snap.id.to_string();
     let short_id = id.chars().take(8).collect();
-    let timestamp_secs = snap.time.timestamp().as_second();
     let time_display = snap.time.strftime("%Y-%m-%d %H:%M:%S").to_string();
 
     let (total_files, total_bytes) = match snap.summary {
@@ -168,13 +391,11 @@ fn snapshot_to_info(snap: SnapshotFile) -> SnapshotInfo {
         short_id,
         tree_id: snap.tree,
         time_display,
-        timestamp_secs,
         hostname: snap.hostname,
         username: snap.username,
         label: snap.label,
         paths,
         tags,
-        description: snap.description,
         total_files,
         total_bytes,
     }
@@ -242,7 +463,7 @@ fn node_to_entry(node: Node, parent_path: &str) -> BrowserEntry {
     }
 }
 
-/// Formats a byte count into human-readable units (B, KB, MB, GB, TB).
+/// Formats a byte count into human-readable units (B, KiB, MiB, GiB, TiB).
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     if bytes < 1024 {
@@ -342,15 +563,18 @@ mod tests {
 
         // Walk down the tree from root until we reach hello.txt and notes/todo.md
         let mut current_tree = snaps[0].tree_id;
-        let mut found_hello = false;
+        let mut current_path = String::new();
+        let mut hello_path = None;
+        let mut notes_path = None;
         let mut found_todo = false;
         for _ in 0..10 {
-            let entries = opened.list_tree(current_tree, "").unwrap();
-            if entries.iter().any(|e| e.name == "hello.txt") {
-                found_hello = true;
+            let entries = opened.list_tree(current_tree, &current_path).unwrap();
+            if let Some(hello) = entries.iter().find(|e| e.name == "hello.txt") {
+                hello_path = Some(hello.full_path.clone());
                 if let Some(notes_dir) = entries.iter().find(|e| e.name == "notes") {
+                    notes_path = Some(notes_dir.full_path.clone());
                     let notes_entries = opened
-                        .list_tree(notes_dir.subtree.unwrap(), "/notes")
+                        .list_tree(notes_dir.subtree.unwrap(), &notes_dir.full_path)
                         .unwrap();
                     found_todo = notes_entries.iter().any(|e| e.name == "todo.md");
                 }
@@ -358,13 +582,34 @@ mod tests {
             }
             if let Some(first_dir) = entries.iter().find(|e| e.subtree.is_some()) {
                 current_tree = first_dir.subtree.unwrap();
+                current_path = first_dir.full_path.clone();
             } else {
                 break;
             }
         }
 
-        let _ = fs::remove_dir_all(&base);
-        assert!(found_hello, "Expected to find hello.txt in snapshot tree");
+        assert!(hello_path.is_some(), "Expected to find hello.txt in snapshot tree");
         assert!(found_todo, "Expected to find notes/todo.md in snapshot tree");
+
+        // Verify FullRepo file extraction & directory restore
+        let full = open_full_repository(&cfg, SharedProgress::new()).unwrap();
+        let extracted_file = base.join("extracted_hello.txt");
+        full.extract_file(snaps[0].tree_id, hello_path.as_deref().unwrap(), &extracted_file)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&extracted_file).unwrap(), "hello rustic");
+
+        let restored_notes = base.join("restored_notes");
+        full.restore_directory(
+            snaps[0].tree_id,
+            notes_path.as_deref().unwrap(),
+            &restored_notes,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(restored_notes.join("todo.md")).unwrap(),
+            "- test browse"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

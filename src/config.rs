@@ -44,14 +44,16 @@ impl RepoConfig {
     /// Infer a short human-readable backend badge from the repository URI/path.
     pub fn backend_badge(&self) -> &'static str {
         let lower = self.repository.trim().to_ascii_lowercase();
-        if lower.starts_with("rest:") {
+        if lower == "opendal:b2" || lower.starts_with("opendal:b2:") || lower.starts_with("b2:") {
+            "B2"
+        } else if lower == "opendal:s3" || lower.starts_with("opendal:s3:") || lower.starts_with("s3:") {
+            "S3"
+        } else if lower.starts_with("rest:") {
             "REST"
         } else if lower.starts_with("rclone:") {
             "RCLONE"
         } else if lower.starts_with("opendal:") {
             "OPENDAL"
-        } else if lower.starts_with("s3:") {
-            "S3"
         } else if lower.starts_with("sftp:") {
             "SFTP"
         } else {
@@ -63,11 +65,21 @@ impl RepoConfig {
 /// Top-level persisted application configuration.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AppConfig {
+    /// Persisted UI theme: `"light"` (default) or `"dark"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     #[serde(default)]
     pub repositories: Vec<RepoConfig>,
 }
 
 impl AppConfig {
+    pub fn is_dark_theme(&self) -> bool {
+        matches!(self.theme.as_deref(), Some("dark"))
+    }
+
+    pub fn set_dark_theme(&mut self, dark: bool) {
+        self.theme = Some(if dark { "dark" } else { "light" }.to_string());
+    }
     /// Returns the OS-appropriate config file path, e.g. `%APPDATA%\rustic-gui\config\repositories.toml`.
     pub fn config_path() -> Result<PathBuf> {
         let proj = ProjectDirs::from("io", "rustic-gui", "rustic-gui")
@@ -123,7 +135,7 @@ impl AppConfig {
     }
 }
 
-/// Parses newline-separated `key=value` pairs into a `BTreeMap`.
+/// Parses newline-separated `key=value` pairs into a `BTreeMap`, trimming whitespace and optional quotes.
 pub fn parse_options_text(text: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for line in text.lines() {
@@ -133,13 +145,26 @@ pub fn parse_options_text(text: &str) -> BTreeMap<String, String> {
         }
         if let Some((k, v)) = trimmed.split_once('=') {
             let key = k.trim();
-            let val = v.trim();
+            let val = strip_quotes(v.trim());
             if !key.is_empty() {
                 map.insert(key.to_string(), val.to_string());
             }
         }
     }
     map
+}
+
+/// Strips a single pair of matching surrounding `"` or `'` quotes if present.
+pub fn strip_quotes(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
 }
 
 /// Formats a `BTreeMap` of backend options into newline-separated `key=value` lines.
