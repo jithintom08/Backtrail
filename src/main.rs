@@ -4,16 +4,18 @@ mod assets;
 mod config;
 mod dashboard;
 mod rustic_service;
+mod theme;
 mod ui;
 mod webdav;
 
 use gpui::{
     AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
-use gpui_component::{Root, Theme, ThemeMode};
+use gpui_component::Root;
 
 use crate::assets::RusticAssets;
 use crate::config::AppConfig;
+use crate::theme::apply_backtrail_theme;
 use crate::ui::RusticGuiApp;
 
 fn main() {
@@ -26,15 +28,7 @@ fn main() {
             .ok()
             .map(|c| c.is_dark_theme())
             .unwrap_or(false);
-        Theme::change(
-            if initial_dark {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            },
-            None,
-            cx,
-        );
+        apply_backtrail_theme(initial_dark, None, cx);
 
         let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
         let options = WindowOptions {

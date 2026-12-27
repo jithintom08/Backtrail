@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, PathPromptOptions, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, div, hsla,
-    img, px, relative, uniform_list,
+    App, AppContext, ClipboardItem, Context, Entity, Image, ImageFormat, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render, ScrollStrategy,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle,
+    Window, div, hsla, img, px, relative, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -17,8 +17,8 @@ use gpui_component::scroll::ScrollableElement;
 use gpui_component::select::{Select, SelectEvent, SelectItem, SelectState};
 use gpui_component::switch::Switch;
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, IndexPath, Sizable, StyledExt, Theme, ThemeMode,
-    WindowExt, h_flex, v_flex,
+    ActiveTheme, Disableable, Icon, IconName, IndexPath, Sizable, StyledExt, WindowExt, h_flex,
+    v_flex,
 };
 use rustic_core::TreeId;
 
@@ -30,6 +30,7 @@ use crate::rustic_service::{
     BrowserEntry, DiffKind, EntryKind, FullRepo, OpenedRepo, ProgressSnapshot, SharedProgress,
     SnapshotDiff, SnapshotInfo, format_bytes, open_full_repository, open_repository_fast,
 };
+use crate::theme::apply_backtrail_theme;
 use crate::webdav::{WebDavHandle, start_webdav_server};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,6 +227,7 @@ pub struct RusticGuiApp {
 
     webdav: Option<WebDavHandle>,
     repo_modal: Option<RepoFormModal>,
+    logo_image: Arc<Image>,
 }
 
 fn clean_field(val: &str) -> String {
@@ -359,6 +361,10 @@ impl RusticGuiApp {
             is_dark,
             webdav: None,
             repo_modal: None,
+            logo_image: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../assets/backtrail.png").to_vec(),
+            )),
         };
         if has_repos {
             app.refresh_all_health(cx);
@@ -1376,12 +1382,7 @@ impl RusticGuiApp {
 
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.is_dark = !self.is_dark;
-        let mode = if self.is_dark {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        };
-        Theme::change(mode, Some(window), cx);
+        apply_backtrail_theme(self.is_dark, Some(window), cx);
         self.config.set_dark_theme(self.is_dark);
         let _ = self.config.save();
         cx.notify();
@@ -1945,7 +1946,12 @@ impl RusticGuiApp {
                                     .gap_2()
                                     .items_center()
                                     .flex_shrink_0()
-                                    .child(img("backtrail.png").size(px(24.0)).flex_shrink_0())
+                                    .child(
+                                        img(self.logo_image.clone())
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .flex_shrink_0(),
+                                    )
                                     .child(
                                         div()
                                             .font_semibold()
@@ -2096,7 +2102,9 @@ impl RusticGuiApp {
                                 )
                             })
                             .when(
-                                self.webdav.is_none() && self.opened_repo.is_some(),
+                                self.active_tab == AppTab::Browser
+                                    && self.webdav.is_none()
+                                    && self.opened_repo.is_some(),
                                 |el| {
                                     el.child(
                                         Button::new("webdav-start")
@@ -2111,19 +2119,22 @@ impl RusticGuiApp {
                                     )
                                 },
                             )
-                            .when(self.selected_repo_id.is_some(), |el| {
-                                let repo_id = self.selected_repo_id.clone().unwrap();
-                                el.child(
-                                    Button::new("refresh-repo")
-                                        .small()
-                                        .ghost()
-                                        .icon(IconName::Redo)
-                                        .label("Refresh")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.connect_repository(repo_id.clone(), true, cx);
-                                        })),
-                                )
-                            })
+                            .when(
+                                self.active_tab == AppTab::Browser && self.selected_repo_id.is_some(),
+                                |el| {
+                                    let repo_id = self.selected_repo_id.clone().unwrap();
+                                    el.child(
+                                        Button::new("refresh-repo")
+                                            .small()
+                                            .ghost()
+                                            .icon(IconName::Redo)
+                                            .label("Refresh")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.connect_repository(repo_id.clone(), true, cx);
+                                            })),
+                                    )
+                                },
+                            )
                             .child(
                                 Button::new("toggle-theme")
                                     .small()
@@ -2289,50 +2300,60 @@ impl RusticGuiApp {
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .mt_1()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .truncate()
-                                            .child(subtitle),
-                                    )
-                                    .child(
                                         h_flex()
                                             .mt_1()
+                                            .justify_between()
+                                            .items_center()
                                             .gap_1()
-                                            .justify_end()
                                             .child(
-                                                Button::new(SharedString::from(format!(
-                                                    "edit-{}",
-                                                    repo.id
-                                                )))
-                                                .xsmall()
-                                                .ghost()
-                                                .label("Edit")
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.open_repo_modal(
-                                                            Some(&repo_for_edit),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .font_family(MONO_FONT)
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .truncate()
+                                                    .child(subtitle),
                                             )
                                             .child(
-                                                Button::new(SharedString::from(format!(
-                                                    "del-{}",
-                                                    repo.id
-                                                )))
-                                                .xsmall()
-                                                .ghost()
-                                                .label("Remove")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.delete_repository(
-                                                        repo_id_del.clone(),
-                                                        cx,
-                                                    );
-                                                })),
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "edit-{}",
+                                                            repo.id
+                                                        )))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .icon(IconName::Settings2)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.open_repo_modal(
+                                                                    Some(&repo_for_edit),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "del-{}",
+                                                            repo.id
+                                                        )))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .icon(IconName::Delete)
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.delete_repository(
+                                                                repo_id_del.clone(),
+                                                                cx,
+                                                            );
+                                                        })),
+                                                    ),
                                             ),
                                     )
                             }))
@@ -2802,34 +2823,56 @@ impl RusticGuiApp {
                             })),
                     )
                     .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .items_center()
-                            .overflow_hidden()
-                            .children(breadcrumbs.into_iter().enumerate().map(|(idx, bc)| {
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .when(idx > 0, |el| {
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("/"),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new(SharedString::from(format!("bc-{idx}")))
+                        {
+                            // Keep the most recent folders visible so the current folder is never chopped off.
+                            let total_bc = breadcrumbs.len();
+                            let max_visible = 4usize;
+                            let skip = total_bc.saturating_sub(max_visible);
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.0))
+                                .items_center()
+                                .overflow_hidden()
+                                .when(skip > 0, |el| {
+                                    el.child(
+                                        Button::new("bc-root-jump")
                                             .xsmall()
                                             .ghost()
-                                            .label(bc.label)
+                                            .label("…")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.navigate_to_breadcrumb(idx, cx);
+                                                this.navigate_to_breadcrumb(0, cx);
                                             })),
                                     )
-                            })),
+                                })
+                                .children(breadcrumbs.into_iter().enumerate().skip(skip).map(
+                                    |(idx, bc)| {
+                                        let is_last = idx + 1 == total_bc;
+                                        h_flex()
+                                            .gap(px(2.0))
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .when(idx > skip || skip > 0, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("/"),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new(SharedString::from(format!("bc-{idx}")))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label(bc.label)
+                                                    .when(is_last, |b| b.font_semibold())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.navigate_to_breadcrumb(idx, cx);
+                                                    })),
+                                            )
+                                    },
+                                ))
+                        },
                     )
                     .child(
                         div()
@@ -3134,13 +3177,27 @@ impl RusticGuiApp {
                     } else {
                         h_flex()
                             .justify_between()
+                            .items_center()
+                            .gap_4()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(self.status_message.clone())
-                            .child(format!(
-                                "{folder_count} folder(s), {file_count} file(s) • {}",
-                                format_bytes(total_size)
-                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(MONO_FONT)
+                                    .truncate()
+                                    .child(self.status_message.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(MONO_FONT)
+                                    .child(format!(
+                                        "{folder_count} folder(s), {file_count} file(s) • {}",
+                                        format_bytes(total_size)
+                                    )),
+                            )
                             .into_any_element()
                     }),
             )
@@ -3233,16 +3290,6 @@ impl RusticGuiApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh_all_health(cx);
                                     })),
-                            )
-                            .child(
-                                Button::new("dash-add-loc")
-                                    .small()
-                                    .primary()
-                                    .icon(IconName::Plus)
-                                    .label("Add Location")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_repo_modal(None, window, cx);
-                                    })),
                             ),
                     ),
             )
@@ -3328,12 +3375,13 @@ impl RusticGuiApp {
                             .cloned()
                             .unwrap_or_default();
 
+                        let checking_blue = hsla(0.58, 0.72, 0.48, 1.0);
                         let (dot_color, status_label) = match health.status {
                             HealthStatus::Healthy => (green, format!("Healthy • {}", health.last_backup_age)),
                             HealthStatus::Warning => (amber, format!("Aging • {}", health.last_backup_age)),
                             HealthStatus::Stale => (red, format!("Stale • {}", health.last_backup_age)),
                             HealthStatus::Error => (red, "Connection Error".to_string()),
-                            HealthStatus::Checking => (theme.primary, "Checking...".to_string()),
+                            HealthStatus::Checking => (checking_blue, "Checking...".to_string()),
                             HealthStatus::Unchecked => (theme.muted_foreground, "Not checked".to_string()),
                         };
 
@@ -3366,14 +3414,23 @@ impl RusticGuiApp {
                             .border_1()
                             .border_color(theme.border)
                             .shadow_xs()
-                            .overflow_hidden()
-                            // Left color-coded health accent stripe
-                            .child(div().w(px(4.0)).h_full().flex_shrink_0().bg(dot_color))
+                            // Clean inset left health accent pill (never clips rounded corners)
+                            .child(
+                                div()
+                                    .w(px(4.0))
+                                    .my(px(12.0))
+                                    .ml(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(dot_color),
+                            )
                             .child(
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .p_4()
+                                    .pl_3()
+                                    .pr_4()
+                                    .py_4()
                                     .gap_3()
                             // Card Title + Status Pill
                             .child(
