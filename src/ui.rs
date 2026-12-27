@@ -3296,6 +3296,7 @@ impl RusticGuiApp {
             // KPI Summary Strip
             .child(
                 h_flex()
+                    .mt_2()
                     .gap_4()
                     .flex_wrap()
                     .child(render_kpi_card(
@@ -3365,6 +3366,7 @@ impl RusticGuiApp {
                     .into_any_element()
             } else {
                 h_flex()
+                    .mt_5()
                     .gap_4()
                     .flex_wrap()
                     .items_start()
@@ -3413,7 +3415,7 @@ impl RusticGuiApp {
                             .flex_1()
                             .min_w(px(340.0))
                             .max_w(px(540.0))
-                            .min_h(px(320.0))
+                            .h(px(360.0))
                             .rounded_lg()
                             .bg(theme.sidebar)
                             .border_1()
@@ -3432,6 +3434,7 @@ impl RusticGuiApp {
                             .child(
                                 v_flex()
                                     .flex_1()
+                                    .h_full()
                                     .min_w_0()
                                     .pl_3()
                                     .pr_4()
