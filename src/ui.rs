@@ -14,6 +14,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::select::{Select, SelectEvent, SelectItem, SelectState};
+use gpui_component::switch::Switch;
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, IndexPath, Sizable, StyledExt, Theme, ThemeMode,
     WindowExt, h_flex, v_flex,
@@ -301,7 +302,7 @@ impl RusticGuiApp {
         };
 
         let is_dark = config.is_dark_theme();
-        let has_repos = !config.repositories.is_empty();
+        let has_repos = !config.repositories.is_empty() && config.auto_check_enabled();
         let mut app = Self {
             active_tab: AppTab::Dashboard,
             config,
@@ -2895,7 +2896,27 @@ impl RusticGuiApp {
                     )
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                Switch::new("dash-auto-check")
+                                    .small()
+                                    .checked(self.config.auto_check_enabled())
+                                    .label("Auto-check on startup")
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.config.auto_check_on_startup = Some(*checked);
+                                        if let Err(err) = this.config.save() {
+                                            this.error_message =
+                                                Some(format!("Failed to save setting: {err:#}"));
+                                        }
+                                        this.status_message = if *checked {
+                                            "Dashboard will auto-check all locations on startup".into()
+                                        } else {
+                                            "Auto-check disabled • use Refresh All when needed".into()
+                                        };
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
                                 Button::new("dash-refresh-all")
                                     .small()

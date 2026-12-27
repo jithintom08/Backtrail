@@ -200,6 +200,9 @@ pub struct AppConfig {
     /// Persisted UI theme: `"light"` (default) or `"dark"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// Whether the Dashboard runs health checks automatically on app startup (default: true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_check_on_startup: Option<bool>,
     #[serde(default)]
     pub repositories: Vec<RepoConfig>,
 }
@@ -211,6 +214,10 @@ impl AppConfig {
 
     pub fn set_dark_theme(&mut self, dark: bool) {
         self.theme = Some(if dark { "dark" } else { "light" }.to_string());
+    }
+
+    pub fn auto_check_enabled(&self) -> bool {
+        self.auto_check_on_startup.unwrap_or(true)
     }
 
     /// Returns the OS-appropriate config file path, e.g. `%APPDATA%\rustic-gui\rustic-gui\config\repositories.toml`.
@@ -255,6 +262,7 @@ impl AppConfig {
         }
         let sanitized = Self {
             theme: self.theme.clone(),
+            auto_check_on_startup: self.auto_check_on_startup,
             repositories: self
                 .repositories
                 .iter()
