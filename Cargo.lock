@@ -622,7 +622,7 @@ dependencies = [
  "rustic_backend",
  "rustic_core",
  "serde",
- "toml 0.8.23",
+ "toml 1.2.3+spec-1.1.0",
  "uuid",
  "winres",
 ]
