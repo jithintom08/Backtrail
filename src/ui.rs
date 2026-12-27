@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    PathPromptOptions, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, UniformListScrollHandle, Window, div, px, relative, uniform_list,
+    App, AppContext, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement, PathPromptOptions, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, div, px,
+    relative, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -26,6 +27,7 @@ use crate::rustic_service::{
     BrowserEntry, EntryKind, FullRepo, OpenedRepo, ProgressSnapshot, SharedProgress, SnapshotInfo,
     format_bytes, open_full_repository, open_repository_fast,
 };
+use crate::webdav::{WebDavHandle, start_webdav_server};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackendKind {
@@ -189,6 +191,7 @@ pub struct RusticGuiApp {
     status_message: String,
     is_dark: bool,
 
+    webdav: Option<WebDavHandle>,
     repo_modal: Option<RepoFormModal>,
 }
 
@@ -312,6 +315,7 @@ impl RusticGuiApp {
             error_message: load_err,
             status_message,
             is_dark,
+            webdav: None,
             repo_modal: None,
         }
     }
@@ -1087,6 +1091,139 @@ impl RusticGuiApp {
         .detach();
     }
 
+    fn mount_or_unmount_webdav_drive(&mut self, cx: &mut Context<Self>) {
+        let Some(handle) = self.webdav.clone() else {
+            return;
+        };
+
+        if handle.mounted_drive().is_some() {
+            self.loading_message = Some("Unmounting drive...".to_string());
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { handle.unmount_drive() })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.loading_message = None;
+                    match res {
+                        Ok(Some(letter)) => {
+                            app.status_message = format!("Unmounted drive {letter}");
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            app.error_message = Some(format!("Unmount failed: {err:#}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        self.error_message = None;
+        self.loading_message = Some("Mounting WebDAV as Windows drive...".to_string());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { handle.mount_drive() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.loading_message = None;
+                match res {
+                    Ok(letter) => {
+                        let drive_root = PathBuf::from(format!("{letter}\\"));
+                        app.status_message = format!("Mounted snapshots at {letter}\\");
+                        cx.open_with_system(&drive_root);
+                    }
+                    Err(err) => {
+                        app.error_message = Some(format!("{err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_webdav(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.webdav.take() {
+            let url = handle.url();
+            handle.stop();
+            self.status_message = format!("Stopped WebDAV server ({url})");
+            cx.notify();
+            return;
+        }
+
+        let Some(repo_id) = self.selected_repo_id.clone() else {
+            return;
+        };
+        let Some(cfg) = self
+            .config
+            .repositories
+            .iter()
+            .find(|r| r.id == repo_id)
+            .cloned()
+        else {
+            return;
+        };
+        let cached_full = self
+            .repo_cache
+            .get(&repo_id)
+            .and_then(|c| c.full_repo.clone());
+
+        let label = format!("Starting WebDAV for '{}'...", cfg.name);
+        self.error_message = None;
+        self.live_progress.set_manual(label.clone());
+        self.progress_snapshot = self.live_progress.snapshot();
+        self.loading_message = Some(label);
+        cx.notify();
+        self.start_progress_poller(repo_id.clone(), cx);
+
+        let progress_bg = self.live_progress.clone();
+        cx.spawn(async move |this, cx| {
+            let repo_name = cfg.name.clone();
+            let repo_id_bg = repo_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let full = match cached_full {
+                        Some(f) => f,
+                        None => open_full_repository(&cfg, progress_bg.clone())?,
+                    };
+                    progress_bg.set_manual("Building WebDAV snapshot VFS...");
+                    let handle = start_webdav_server(repo_id_bg, repo_name, full.clone(), 8088)?;
+                    Ok::<_, anyhow::Error>((full, handle))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.live_progress.clear();
+                app.progress_snapshot = ProgressSnapshot::default();
+                app.loading_message = None;
+                match result {
+                    Ok((full, handle)) => {
+                        if let Some(cache) = app.repo_cache.get_mut(&repo_id) {
+                            cache.full_repo = Some(full);
+                        }
+                        let url = handle.url();
+                        let unc = handle.unc_path();
+                        app.status_message =
+                            format!("WebDAV running at {url} • Explorer: {unc}");
+                        app.webdav = Some(handle);
+                    }
+                    Err(err) => {
+                        app.error_message = Some(format!("Failed to start WebDAV: {err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.is_dark = !self.is_dark;
         let mode = if self.is_dark {
@@ -1456,6 +1593,98 @@ impl RusticGuiApp {
                             .gap_2()
                             .items_center()
                             .flex_shrink_0()
+                            .when_some(self.webdav.clone(), |el, dav| {
+                                let url_open = dav.url();
+                                let url_copy = dav.url();
+                                let unc_copy = dav.unc_path();
+                                let mounted = dav.mounted_drive();
+                                el.when_some(mounted.clone(), |el, letter| {
+                                    let drive_path = PathBuf::from(format!("{letter}\\"));
+                                    el.child(
+                                        Button::new("webdav-open-drive")
+                                            .small()
+                                            .primary()
+                                            .icon(IconName::FolderOpen)
+                                            .label(format!("Open {letter}"))
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.open_with_system(&drive_path);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("webdav-unmount")
+                                            .small()
+                                            .ghost()
+                                            .label(format!("Unmount {letter}"))
+                                            .disabled(self.loading_message.is_some())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.mount_or_unmount_webdav_drive(cx);
+                                            })),
+                                    )
+                                })
+                                .when(mounted.is_none(), |el| {
+                                    el.child(
+                                        Button::new("webdav-mount-drive")
+                                            .small()
+                                            .primary()
+                                            .icon(IconName::Folder)
+                                            .label("Mount Drive")
+                                            .disabled(self.loading_message.is_some())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.mount_or_unmount_webdav_drive(cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("webdav-open-browser")
+                                        .small()
+                                        .ghost()
+                                        .icon(IconName::ExternalLink)
+                                        .label(format!(":{}", dav.port))
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.open_url(&url_open);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("webdav-copy-url")
+                                        .small()
+                                        .ghost()
+                                        .label("Copy DAV")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                url_copy.clone(),
+                                            ));
+                                            this.status_message = format!(
+                                                "Copied {url_copy} (Explorer UNC: {unc_copy})"
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("webdav-stop")
+                                        .small()
+                                        .danger()
+                                        .label("Stop WebDAV")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_webdav(cx);
+                                        })),
+                                )
+                            })
+                            .when(
+                                self.webdav.is_none() && self.opened_repo.is_some(),
+                                |el| {
+                                    el.child(
+                                        Button::new("webdav-start")
+                                            .small()
+                                            .ghost()
+                                            .icon(IconName::ExternalLink)
+                                            .label("WebDAV")
+                                            .disabled(self.loading_message.is_some())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_webdav(cx);
+                                            })),
+                                    )
+                                },
+                            )
                             .when(self.selected_repo_id.is_some(), |el| {
                                 let repo_id = self.selected_repo_id.clone().unwrap();
                                 el.child(
@@ -1799,7 +2028,7 @@ impl RusticGuiApp {
                                                 div()
                                                     .px_2()
                                                     .py(px(3.0))
-                                                    .h(px(88.0))
+                                                    .h(px(108.0))
                                                     .w_full()
                                                     .child(
                                                         div()
@@ -1807,6 +2036,7 @@ impl RusticGuiApp {
                                                                 "vsnap-{row_idx}"
                                                             )))
                                                             .size_full()
+                                                            .overflow_hidden()
                                                             .p_2()
                                                             .rounded_md()
                                                             .cursor_pointer()
@@ -1834,8 +2064,10 @@ impl RusticGuiApp {
                                                                 h_flex()
                                                                     .justify_between()
                                                                     .items_center()
+                                                                    .gap_2()
                                                                     .child(
                                                                         div()
+                                                                            .flex_shrink_0()
                                                                             .px(px(6.0))
                                                                             .py(px(1.0))
                                                                             .rounded_sm()
@@ -1852,6 +2084,7 @@ impl RusticGuiApp {
                                                                     )
                                                                     .child(
                                                                         div()
+                                                                            .flex_shrink_0()
                                                                             .text_xs()
                                                                             .text_color(
                                                                                 theme
@@ -1876,9 +2109,12 @@ impl RusticGuiApp {
                                                                 h_flex()
                                                                     .mt_1()
                                                                     .justify_between()
+                                                                    .items_center()
                                                                     .gap_2()
                                                                     .child(
                                                                         div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
                                                                             .text_xs()
                                                                             .text_color(
                                                                                 theme
@@ -1892,6 +2128,7 @@ impl RusticGuiApp {
                                                                         |el, s| {
                                                                             el.child(
                                                                                 div()
+                                                                                    .flex_shrink_0()
                                                                                     .text_xs()
                                                                                     .text_color(
                                                                                         theme
@@ -1905,6 +2142,7 @@ impl RusticGuiApp {
                                                             .when_some(tags_text, |el, t| {
                                                                 el.child(
                                                                     div()
+                                                                        .mt(px(2.0))
                                                                         .text_xs()
                                                                         .text_color(theme.primary)
                                                                         .truncate()

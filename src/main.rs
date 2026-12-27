@@ -4,6 +4,7 @@ mod assets;
 mod config;
 mod rustic_service;
 mod ui;
+mod webdav;
 
 use gpui::{AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_component::{Root, Theme, ThemeMode};

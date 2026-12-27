@@ -262,6 +262,10 @@ pub fn open_full_repository(cfg: &RepoConfig, progress: SharedProgress) -> Resul
 }
 
 impl FullRepo {
+    pub fn inner(&self) -> &Repository<IndexedFullStatus> {
+        &self.inner
+    }
+
     /// Extracts a single regular file from `root_tree` at `repo_path` to `dest_file`.
     pub fn extract_file(
         &self,
