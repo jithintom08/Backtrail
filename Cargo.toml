@@ -3,6 +3,7 @@ name = "rustic-gui"
 version = "0.1.0"
 edition = "2024"
 description = "A native GPUI desktop interface for browsing and managing restic/rustic backup repositories"
+license = "MIT"
 
 [dependencies]
 gpui = "0.2"
