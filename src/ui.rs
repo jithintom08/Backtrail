@@ -3407,14 +3407,19 @@ impl RusticGuiApp {
                         let host_pills: Vec<String> = health.hosts.iter().take(4).cloned().collect();
                         let extra_hosts = health.hosts.len().saturating_sub(host_pills.len());
 
-                        h_flex()
-                            .w(px(380.0))
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_1()
+                            .min_w(px(340.0))
+                            .max_w(px(540.0))
+                            .min_h(px(320.0))
                             .rounded_lg()
                             .bg(theme.sidebar)
                             .border_1()
                             .border_color(theme.border)
                             .shadow_xs()
-                            // Clean inset left health accent pill (never clips rounded corners)
+                            // Clean inset left health accent pill (stretches cleanly with card height)
                             .child(
                                 div()
                                     .w(px(4.0))
@@ -3638,9 +3643,10 @@ impl RusticGuiApp {
                                         )
                                     }),
                             )
-                            // 14-Day Activity Sparkline
+                            // 14-Day Activity Sparkline (pinned near bottom so all cards align evenly)
                             .child(
                                 v_flex()
+                                    .mt_auto()
                                     .gap_1()
                                     .child(
                                         h_flex()
