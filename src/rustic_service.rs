@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -336,6 +337,37 @@ pub fn open_repository(cfg: &RepoConfig) -> Result<OpenedRepo> {
     open_repository_fast(cfg, SharedProgress::new())?.into_indexed()
 }
 
+/// Kind of change detected when comparing two snapshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffKind {
+    Added,
+    Removed,
+    Modified,
+}
+
+/// A single changed path between a base snapshot (A) and a target snapshot (B).
+#[derive(Clone, Debug)]
+pub struct DiffEntry {
+    pub path: String,
+    pub kind: DiffKind,
+    pub is_dir: bool,
+    pub old_size: Option<u64>,
+    pub new_size: Option<u64>,
+}
+
+/// Summary and sorted list of differences between two snapshot trees.
+#[derive(Clone, Debug, Default)]
+pub struct SnapshotDiff {
+    pub entries: Vec<DiffEntry>,
+    pub added_count: usize,
+    pub removed_count: usize,
+    pub modified_count: usize,
+    pub size_delta: i64,
+    pub truncated: bool,
+}
+
+const MAX_DIFF_ENTRIES: usize = 50_000;
+
 impl OpenedRepo {
     /// Lists all snapshots in the repository, sorted newest-first.
     #[cfg(test)]
@@ -348,6 +380,142 @@ impl OpenedRepo {
         snaps.sort_by(|a, b| b.time.cmp(&a.time));
 
         Ok(snaps.into_iter().map(snapshot_to_info).collect())
+    }
+
+    /// Compares two snapshot root trees (`base_tree` -> `target_tree`) using only the tree index.
+    /// Identical subtrees are skipped in O(1) via their content-addressed `TreeId`.
+    pub fn diff_trees(&self, base_tree: TreeId, target_tree: TreeId) -> Result<SnapshotDiff> {
+        let mut diff = SnapshotDiff::default();
+        if base_tree == target_tree {
+            return Ok(diff);
+        }
+        self.diff_trees_recursive(base_tree, target_tree, "", &mut diff)?;
+        Ok(diff)
+    }
+
+    fn diff_trees_recursive(
+        &self,
+        left_id: TreeId,
+        right_id: TreeId,
+        prefix: &str,
+        diff: &mut SnapshotDiff,
+    ) -> Result<()> {
+        if left_id == right_id || diff.entries.len() >= MAX_DIFF_ENTRIES {
+            if diff.entries.len() >= MAX_DIFF_ENTRIES {
+                diff.truncated = true;
+            }
+            return Ok(());
+        }
+
+        let left_tree = self
+            .inner
+            .get_tree(&left_id)
+            .with_context(|| format!("Failed to load base tree {left_id}"))?;
+        let right_tree = self
+            .inner
+            .get_tree(&right_id)
+            .with_context(|| format!("Failed to load target tree {right_id}"))?;
+
+        let mut left_map: BTreeMap<String, Node> = BTreeMap::new();
+        for node in left_tree.nodes {
+            left_map.insert(node.name().to_string_lossy().to_string(), node);
+        }
+
+        let mut right_map: BTreeMap<String, Node> = BTreeMap::new();
+        for node in right_tree.nodes {
+            right_map.insert(node.name().to_string_lossy().to_string(), node);
+        }
+
+        let all_names: std::collections::BTreeSet<String> = left_map
+            .keys()
+            .chain(right_map.keys())
+            .cloned()
+            .collect();
+
+        for name in all_names {
+            if diff.entries.len() >= MAX_DIFF_ENTRIES {
+                diff.truncated = true;
+                return Ok(());
+            }
+
+            let full_path = if prefix.is_empty() {
+                format!("/{name}")
+            } else {
+                format!("{prefix}/{name}")
+            };
+
+            match (left_map.get(&name), right_map.get(&name)) {
+                (None, Some(r)) => {
+                    let is_dir = matches!(r.node_type, NodeType::Dir);
+                    let new_size = if is_dir { None } else { Some(r.meta.size) };
+                    diff.added_count += 1;
+                    if let Some(sz) = new_size {
+                        diff.size_delta = diff.size_delta.saturating_add(sz as i64);
+                    }
+                    diff.entries.push(DiffEntry {
+                        path: full_path,
+                        kind: DiffKind::Added,
+                        is_dir,
+                        old_size: None,
+                        new_size,
+                    });
+                }
+                (Some(l), None) => {
+                    let is_dir = matches!(l.node_type, NodeType::Dir);
+                    let old_size = if is_dir { None } else { Some(l.meta.size) };
+                    diff.removed_count += 1;
+                    if let Some(sz) = old_size {
+                        diff.size_delta = diff.size_delta.saturating_sub(sz as i64);
+                    }
+                    diff.entries.push(DiffEntry {
+                        path: full_path,
+                        kind: DiffKind::Removed,
+                        is_dir,
+                        old_size,
+                        new_size: None,
+                    });
+                }
+                (Some(l), Some(r)) => {
+                    let l_is_dir = matches!(l.node_type, NodeType::Dir);
+                    let r_is_dir = matches!(r.node_type, NodeType::Dir);
+                    if l_is_dir && r_is_dir {
+                        if let (Some(lt), Some(rt)) = (l.subtree, r.subtree) {
+                            if lt != rt {
+                                self.diff_trees_recursive(lt, rt, &full_path, diff)?;
+                            }
+                        }
+                    } else if l_is_dir != r_is_dir {
+                        diff.modified_count += 1;
+                        diff.entries.push(DiffEntry {
+                            path: full_path,
+                            kind: DiffKind::Modified,
+                            is_dir: r_is_dir,
+                            old_size: if l_is_dir { None } else { Some(l.meta.size) },
+                            new_size: if r_is_dir { None } else { Some(r.meta.size) },
+                        });
+                    } else {
+                        let same_content = l.content == r.content && l.meta.size == r.meta.size;
+                        let same_type = l.node_type == r.node_type;
+                        if !same_content || !same_type {
+                            diff.modified_count += 1;
+                            diff.size_delta = diff
+                                .size_delta
+                                .saturating_add(r.meta.size as i64 - l.meta.size as i64);
+                            diff.entries.push(DiffEntry {
+                                path: full_path,
+                                kind: DiffKind::Modified,
+                                is_dir: false,
+                                old_size: Some(l.meta.size),
+                                new_size: Some(r.meta.size),
+                            });
+                        }
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+
+        Ok(())
     }
 
     /// Lists all direct children of a snapshot directory `TreeId`.
@@ -666,5 +834,78 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn diff_snapshots_detects_added_removed_modified() {
+        let base = std::env::temp_dir().join(format!("rustic_gui_diff_test_{}", Uuid::new_v4()));
+        let repo_dir = base.join("repo");
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("keep.txt"), b"unchanged").unwrap();
+        fs::write(data_dir.join("edit.txt"), b"version 1").unwrap();
+        fs::write(data_dir.join("gone.txt"), b"bye").unwrap();
+
+        let password = "diff-password-123";
+        let backends = BackendOptions::default()
+            .repository(repo_dir.to_string_lossy().to_string())
+            .to_backends()
+            .unwrap();
+        let repo = Repository::new(&RepositoryOptions::default(), &backends)
+            .unwrap()
+            .init(
+                &Credentials::password(password),
+                &KeyOptions::default(),
+                &ConfigOptions::default(),
+            )
+            .unwrap()
+            .to_indexed_ids()
+            .unwrap();
+
+        let source = PathList::from_string(data_dir.to_str().unwrap())
+            .unwrap()
+            .sanitize()
+            .unwrap();
+        let snap1 = repo
+            .backup(
+                &BackupOptions::default(),
+                &source,
+                SnapshotOptions::default().to_snapshot().unwrap(),
+            )
+            .unwrap();
+
+        // Mutate directory: modify edit.txt, remove gone.txt, add added.txt
+        fs::write(data_dir.join("edit.txt"), b"version 2 longer").unwrap();
+        fs::remove_file(data_dir.join("gone.txt")).unwrap();
+        fs::write(data_dir.join("added.txt"), b"new file").unwrap();
+
+        let snap2 = repo
+            .backup(
+                &BackupOptions::default(),
+                &source,
+                SnapshotOptions::default().to_snapshot().unwrap(),
+            )
+            .unwrap();
+        drop(repo);
+
+        let cfg = RepoConfig::new(
+            "Diff Test",
+            repo_dir.to_string_lossy().to_string(),
+            Some(password.to_string()),
+            None,
+            BTreeMap::new(),
+        );
+        let opened = open_repository(&cfg).unwrap();
+        let diff = opened.diff_trees(snap1.tree, snap2.tree).unwrap();
+
+        let _ = fs::remove_dir_all(&base);
+
+        assert_eq!(diff.added_count, 1);
+        assert_eq!(diff.removed_count, 1);
+        assert_eq!(diff.modified_count, 1);
+        assert!(diff.entries.iter().any(|e| e.kind == DiffKind::Added && e.path.ends_with("added.txt")));
+        assert!(diff.entries.iter().any(|e| e.kind == DiffKind::Removed && e.path.ends_with("gone.txt")));
+        assert!(diff.entries.iter().any(|e| e.kind == DiffKind::Modified && e.path.ends_with("edit.txt")));
+        assert!(!diff.entries.iter().any(|e| e.path.ends_with("keep.txt")));
     }
 }

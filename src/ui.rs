@@ -27,8 +27,8 @@ use crate::config::{
 };
 use crate::dashboard::{HealthStatus, RepoHealthSummary};
 use crate::rustic_service::{
-    BrowserEntry, EntryKind, FullRepo, OpenedRepo, ProgressSnapshot, SharedProgress, SnapshotInfo,
-    format_bytes, open_full_repository, open_repository_fast,
+    BrowserEntry, DiffKind, EntryKind, FullRepo, OpenedRepo, ProgressSnapshot, SharedProgress,
+    SnapshotDiff, SnapshotInfo, format_bytes, open_full_repository, open_repository_fast,
 };
 use crate::webdav::{WebDavHandle, start_webdav_server};
 
@@ -170,6 +170,19 @@ struct RepoFormModal {
     validation_error: Option<String>,
 }
 
+struct CompareModalState {
+    base_snap: SnapshotInfo,
+    target_snap: SnapshotInfo,
+    loading: bool,
+    error: Option<String>,
+    diff: Option<SnapshotDiff>,
+    filter_kind: Option<DiffKind>,
+    filter_input: Entity<InputState>,
+    filtered_indices: Vec<usize>,
+    scroll_handle: UniformListScrollHandle,
+    _sub: Subscription,
+}
+
 const MONO_FONT: &str = "Consolas";
 const MAX_CONCURRENT_HEALTH_CHECKS: usize = 2;
 
@@ -190,6 +203,8 @@ pub struct RusticGuiApp {
     selected_snapshot_id: Option<String>,
     pending_snapshot: Option<SnapshotInfo>,
     snapshots_scroll_handle: UniformListScrollHandle,
+    compare_base: Option<SnapshotInfo>,
+    compare_modal: Option<CompareModalState>,
 
     breadcrumbs: Vec<BreadcrumbItem>,
     entries: Vec<BrowserEntry>,
@@ -325,6 +340,8 @@ impl RusticGuiApp {
             selected_snapshot_id: None,
             pending_snapshot: None,
             snapshots_scroll_handle: UniformListScrollHandle::new(),
+            compare_base: None,
+            compare_modal: None,
             breadcrumbs: Vec::new(),
             entries: Vec::new(),
             filtered_entry_indices: Vec::new(),
@@ -1636,8 +1653,151 @@ impl RusticGuiApp {
         .detach();
     }
 
+    fn start_or_run_compare(
+        &mut self,
+        snap: SnapshotInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.opened_repo.is_none() {
+            self.status_message = "Still indexing repository trees — wait a moment to compare.".into();
+            cx.notify();
+            return;
+        }
+        match self.compare_base.take() {
+            None => {
+                let short = snap.short_id.clone();
+                self.compare_base = Some(snap);
+                self.status_message =
+                    format!("Compare base set to {short} • click 'vs' on another snapshot");
+                cx.notify();
+            }
+            Some(base) if base.id == snap.id => {
+                self.status_message = "Compare cancelled.".into();
+                cx.notify();
+            }
+            Some(base) => {
+                self.open_compare_modal(base, snap, window, cx);
+            }
+        }
+    }
+
+    fn open_compare_modal(
+        &mut self,
+        base_snap: SnapshotInfo,
+        target_snap: SnapshotInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.opened_repo.clone() else {
+            return;
+        };
+
+        let filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter changed paths...")
+        });
+        let sub = cx.subscribe(&filter_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.recompute_compare_filter(cx);
+                cx.notify();
+            }
+        });
+
+        let left_tree = base_snap.tree_id;
+        let right_tree = target_snap.tree_id;
+        let expected_base = base_snap.id.clone();
+        let expected_target = target_snap.id.clone();
+
+        self.compare_modal = Some(CompareModalState {
+            base_snap,
+            target_snap,
+            loading: true,
+            error: None,
+            diff: None,
+            filter_kind: None,
+            filter_input,
+            filtered_indices: Vec::new(),
+            scroll_handle: UniformListScrollHandle::new(),
+            _sub: sub,
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { repo.diff_trees(left_tree, right_tree) })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                let Some(modal) = app.compare_modal.as_mut() else {
+                    return;
+                };
+                if modal.base_snap.id != expected_base || modal.target_snap.id != expected_target {
+                    return;
+                }
+                modal.loading = false;
+                match result {
+                    Ok(diff) => {
+                        let count = diff.entries.len();
+                        modal.diff = Some(diff);
+                        modal.filtered_indices = (0..count).collect();
+                    }
+                    Err(err) => {
+                        modal.error = Some(format!("Compare failed: {err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn swap_compare_snapshots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = self.compare_modal.take() else {
+            return;
+        };
+        self.open_compare_modal(modal.target_snap, modal.base_snap, window, cx);
+    }
+
+    fn recompute_compare_filter(&mut self, cx: &App) {
+        let Some(modal) = self.compare_modal.as_mut() else {
+            return;
+        };
+        let Some(ref diff) = modal.diff else {
+            modal.filtered_indices.clear();
+            return;
+        };
+        let query = modal
+            .filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let kind_filter = modal.filter_kind;
+        modal.filtered_indices = diff
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                if let Some(k) = kind_filter {
+                    if e.kind != k {
+                        return false;
+                    }
+                }
+                if !query.is_empty() && !e.path.to_ascii_lowercase().contains(&query) {
+                    return false;
+                }
+                true
+            })
+            .map(|(i, _)| i)
+            .collect();
+        modal
+            .scroll_handle
+            .scroll_to_item(0, ScrollStrategy::Top);
+    }
+
     fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.repo_modal.is_some() || self.active_tab != AppTab::Browser {
+        if self.repo_modal.is_some() || self.compare_modal.is_some() || self.active_tab != AppTab::Browser {
             return;
         }
 
@@ -2214,6 +2374,36 @@ impl RusticGuiApp {
                     .border_b_1()
                     .border_color(theme.border)
                     .child(Input::new(&self.snapshot_filter_input).small().cleanable(true))
+                    .when_some(self.compare_base.clone(), |el, base| {
+                        el.child(
+                            h_flex()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(theme.accent)
+                                .justify_between()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .font_family(MONO_FONT)
+                                        .text_xs()
+                                        .text_color(theme.accent_foreground)
+                                        .truncate()
+                                        .child(format!("Base {} — click 'vs'", base.short_id)),
+                                )
+                                .child(
+                                    Button::new("cancel-compare-base")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.compare_base = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
                     .when(self.available_hosts.len() > 1, |el| {
                         let hosts = self.available_hosts.clone();
                         let selected = self.selected_host_filter.clone();
@@ -2335,6 +2525,19 @@ impl RusticGuiApp {
                                                 _ => None,
                                             };
                                             let err_count = snap.error_count;
+                                            let snap_for_diff = snap.clone();
+                                            let is_compare_base = this
+                                                .compare_base
+                                                .as_ref()
+                                                .map(|b| b.id == snap.id)
+                                                .unwrap_or(false);
+                                            let diff_label = if is_compare_base {
+                                                "Cancel"
+                                            } else if this.compare_base.is_some() {
+                                                "vs"
+                                            } else {
+                                                "Diff"
+                                            };
 
                                             cards.push(
                                                 div()
@@ -2506,7 +2709,27 @@ impl RusticGuiApp {
                                                                                     "!{err_count}"
                                                                                 )),
                                                                         )
-                                                                    }),
+                                                                    })
+                                                                    .child(
+                                                                        Button::new(SharedString::from(format!(
+                                                                            "diff-snap-{row_idx}"
+                                                                        )))
+                                                                        .xsmall()
+                                                                        .when(is_compare_base, |b| b.danger())
+                                                                        .when(!is_compare_base && this.compare_base.is_some(), |b| b.primary())
+                                                                        .when(this.compare_base.is_none(), |b| b.ghost())
+                                                                        .label(diff_label)
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, window, cx| {
+                                                                                cx.stop_propagation();
+                                                                                this.start_or_run_compare(
+                                                                                    snap_for_diff.clone(),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                    ),
                                                             ),
                                                     ),
                                             );
@@ -3468,6 +3691,379 @@ impl RusticGuiApp {
             })
     }
 
+    fn render_compare_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().colors;
+        let Some(modal) = self.compare_modal.as_ref() else {
+            return div().into_any_element();
+        };
+
+        let green = hsla(0.39, 0.72, 0.42, 1.0);
+        let amber = hsla(0.10, 0.85, 0.48, 1.0);
+        let red = hsla(0.0, 0.75, 0.52, 1.0);
+
+        let base_id = modal.base_snap.short_id.clone();
+        let base_time = modal.base_snap.time_display.clone();
+        let target_id = modal.target_snap.short_id.clone();
+        let target_time = modal.target_snap.time_display.clone();
+        let loading = modal.loading;
+        let error = modal.error.clone();
+        let filter_kind = modal.filter_kind;
+        let filter_input = modal.filter_input.clone();
+        let scroll_handle = modal.scroll_handle.clone();
+        let shown_count = modal.filtered_indices.len();
+
+        let (added, removed, modified, size_delta_str, truncated) = match modal.diff.as_ref() {
+            Some(d) => {
+                let sign = if d.size_delta >= 0 { "+" } else { "-" };
+                let abs_bytes = d.size_delta.unsigned_abs();
+                (
+                    d.added_count,
+                    d.removed_count,
+                    d.modified_count,
+                    format!("{sign}{}", format_bytes(abs_bytes)),
+                    d.truncated,
+                )
+            }
+            None => (0, 0, 0, "—".to_string(), false),
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0.0, 0.0, 0.0, 0.55))
+            .child(
+                v_flex()
+                    .w(px(860.0))
+                    .h(px(620.0))
+                    .p_5()
+                    .gap_3()
+                    .rounded_lg()
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    // Header
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_semibold()
+                                            .text_color(theme.foreground)
+                                            .child("Compare Snapshots"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(1.0))
+                                            .rounded_sm()
+                                            .bg(theme.secondary)
+                                            .font_family(MONO_FONT)
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child(format!("{base_id} ({base_time})")),
+                                    )
+                                    .child(div().text_xs().text_color(theme.muted_foreground).child("→"))
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(1.0))
+                                            .rounded_sm()
+                                            .bg(theme.secondary)
+                                            .font_family(MONO_FONT)
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child(format!("{target_id} ({target_time})")),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("cmp-swap")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Swap A ↔ B")
+                                            .disabled(loading)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.swap_compare_snapshots(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("cmp-close")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Close)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.compare_modal = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    // Summary + Filters
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("cmp-f-all")
+                                            .xsmall()
+                                            .when(filter_kind.is_none(), |b| b.primary())
+                                            .when(filter_kind.is_some(), |b| b.ghost())
+                                            .label(format!("All ({})", added + removed + modified))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.compare_modal.as_mut() {
+                                                    m.filter_kind = None;
+                                                }
+                                                this.recompute_compare_filter(cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("cmp-f-add")
+                                            .xsmall()
+                                            .when(filter_kind == Some(DiffKind::Added), |b| b.primary())
+                                            .when(filter_kind != Some(DiffKind::Added), |b| b.ghost())
+                                            .label(format!("+{added} Added"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.compare_modal.as_mut() {
+                                                    m.filter_kind = Some(DiffKind::Added);
+                                                }
+                                                this.recompute_compare_filter(cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("cmp-f-mod")
+                                            .xsmall()
+                                            .when(filter_kind == Some(DiffKind::Modified), |b| b.primary())
+                                            .when(filter_kind != Some(DiffKind::Modified), |b| b.ghost())
+                                            .label(format!("~{modified} Modified"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.compare_modal.as_mut() {
+                                                    m.filter_kind = Some(DiffKind::Modified);
+                                                }
+                                                this.recompute_compare_filter(cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("cmp-f-rem")
+                                            .xsmall()
+                                            .when(filter_kind == Some(DiffKind::Removed), |b| b.primary())
+                                            .when(filter_kind != Some(DiffKind::Removed), |b| b.ghost())
+                                            .label(format!("-{removed} Removed"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.compare_modal.as_mut() {
+                                                    m.filter_kind = Some(DiffKind::Removed);
+                                                }
+                                                this.recompute_compare_filter(cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .ml_2()
+                                            .font_family(MONO_FONT)
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("Net: {size_delta_str}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(230.0))
+                                    .child(Input::new(&filter_input).small().cleanable(true)),
+                            ),
+                    )
+                    // Results list
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .overflow_hidden()
+                            .child(if loading {
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Comparing snapshot trees (skipping unchanged subtrees)...")
+                                    .into_any_element()
+                            } else if let Some(err) = error {
+                                div()
+                                    .p_4()
+                                    .text_xs()
+                                    .text_color(red)
+                                    .child(err)
+                                    .into_any_element()
+                            } else if shown_count == 0 {
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child(if added + removed + modified == 0 {
+                                        "No differences — both snapshots have identical trees."
+                                    } else {
+                                        "No changed paths match your current filter."
+                                    })
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .relative()
+                                    .size_full()
+                                    .child(
+                                        uniform_list(
+                                            "compare-diff-list",
+                                            shown_count,
+                                            cx.processor(
+                                                |this, range: std::ops::Range<usize>, _window, cx| {
+                                                    let theme = cx.theme().colors;
+                                                    let green = hsla(0.39, 0.72, 0.42, 1.0);
+                                                    let amber = hsla(0.10, 0.85, 0.48, 1.0);
+                                                    let red = hsla(0.0, 0.75, 0.52, 1.0);
+                                                    let mut rows = Vec::with_capacity(range.len());
+                                                    let Some(modal) = this.compare_modal.as_ref() else {
+                                                        return rows;
+                                                    };
+                                                    let Some(diff) = modal.diff.as_ref() else {
+                                                        return rows;
+                                                    };
+                                                    for row_idx in range {
+                                                        let Some(&entry_idx) =
+                                                            modal.filtered_indices.get(row_idx)
+                                                        else {
+                                                            continue;
+                                                        };
+                                                        let Some(entry) = diff.entries.get(entry_idx)
+                                                        else {
+                                                            continue;
+                                                        };
+                                                        let (badge, color) = match entry.kind {
+                                                            DiffKind::Added => ("+", green),
+                                                            DiffKind::Removed => ("-", red),
+                                                            DiffKind::Modified => ("~", amber),
+                                                        };
+                                                        let size_info = match (entry.old_size, entry.new_size) {
+                                                            (None, Some(n)) => format_bytes(n),
+                                                            (Some(o), None) => format_bytes(o),
+                                                            (Some(o), Some(n)) => {
+                                                                format!(
+                                                                    "{} → {}",
+                                                                    format_bytes(o),
+                                                                    format_bytes(n)
+                                                                )
+                                                            }
+                                                            (None, None) => {
+                                                                if entry.is_dir {
+                                                                    "folder".to_string()
+                                                                } else {
+                                                                    "—".to_string()
+                                                                }
+                                                            }
+                                                        };
+                                                        let display_path = if entry.is_dir {
+                                                            format!("{}/", entry.path)
+                                                        } else {
+                                                            entry.path.clone()
+                                                        };
+
+                                                        rows.push(
+                                                            h_flex()
+                                                                .h(px(28.0))
+                                                                .w_full()
+                                                                .px_3()
+                                                                .gap_2()
+                                                                .items_center()
+                                                                .border_b_1()
+                                                                .border_color(theme.border)
+                                                                .bg(if row_idx % 2 == 1 {
+                                                                    theme.list_even
+                                                                } else {
+                                                                    theme.list
+                                                                })
+                                                                .child(
+                                                                    div()
+                                                                        .w(px(18.0))
+                                                                        .flex_shrink_0()
+                                                                        .font_family(MONO_FONT)
+                                                                        .text_xs()
+                                                                        .font_semibold()
+                                                                        .text_color(color)
+                                                                        .child(badge),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .font_family(MONO_FONT)
+                                                                        .text_xs()
+                                                                        .text_color(theme.foreground)
+                                                                        .truncate()
+                                                                        .child(display_path),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .font_family(MONO_FONT)
+                                                                        .text_xs()
+                                                                        .text_color(theme.muted_foreground)
+                                                                        .child(size_info),
+                                                                ),
+                                                        );
+                                                    }
+                                                    rows
+                                                },
+                                            ),
+                                        )
+                                        .size_full()
+                                        .track_scroll(scroll_handle.clone()),
+                                    )
+                                    .vertical_scrollbar(&scroll_handle)
+                                    .into_any_element()
+                            }),
+                    )
+                    // Footer note
+                    .when(truncated, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(amber)
+                                .child("Diff truncated at 50,000 changed entries for performance."),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn render_repo_modal(&self, modal: &RepoFormModal, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().colors;
         let title = if modal.editing_id.is_some() {
@@ -3776,6 +4372,9 @@ impl Render for RusticGuiApp {
             })
             .when_some(self.repo_modal.clone(), |el, modal| {
                 el.child(self.render_repo_modal(&modal, cx))
+            })
+            .when(self.compare_modal.is_some(), |el| {
+                el.child(self.render_compare_modal(cx))
             })
     }
 }
