@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "Backtrail — a native GPUI desktop interface for monitoring, browsing, comparing, and mounting restic/rustic backup repositories"
 license = "MIT"
+repository = "https://github.com/jithintom08/Backtrail"
+homepage = "https://github.com/jithintom08/Backtrail"
+keywords = ["restic", "rustic", "backup", "gpui", "gui"]
+categories = ["gui", "command-line-utilities"]
 
 [dependencies]
 gpui = "0.2"

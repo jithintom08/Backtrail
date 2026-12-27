@@ -98,6 +98,13 @@ The repository includes [`.github/workflows/windows-build.yml`](.github/workflow
 ## WebDAV Drive Mounting Note (Windows)
 Direct drive letter mounting requires the built-in Windows **WebClient** service (`services.msc` → **WebClient**). If it is disabled, you can still open the WebDAV URL in your browser or copy the URL for any WebDAV client.
 
+## Windows SmartScreen Note
+Prebuilt binaries from GitHub Releases are not signed with a paid EV code-signing certificate, so Windows Defender SmartScreen may display *"Windows protected your PC"* on first launch. You can verify the downloaded archive against `SHA256SUMS.txt` attached to each release (or build from source locally).
+
+## Security & Contributing
+- See [SECURITY.md](SECURITY.md) for how credentials are stored and how to privately report security issues.
+- See [CONTRIBUTING.md](CONTRIBUTING.md) for local development and PR guidelines.
+
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
