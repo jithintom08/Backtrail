@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,6 +12,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::select::{Select, SelectEvent, SelectItem, SelectState};
 use gpui_component::switch::Switch;
@@ -169,10 +170,15 @@ struct RepoFormModal {
     validation_error: Option<String>,
 }
 
+const MONO_FONT: &str = "Consolas";
+const MAX_CONCURRENT_HEALTH_CHECKS: usize = 2;
+
 pub struct RusticGuiApp {
     active_tab: AppTab,
     config: AppConfig,
     repo_health: HashMap<String, RepoHealthSummary>,
+    health_queue: VecDeque<String>,
+    health_in_flight: usize,
     selected_repo_id: Option<String>,
     opened_repo: Option<Arc<OpenedRepo>>,
     repo_cache: HashMap<String, CachedRepo>,
@@ -307,6 +313,8 @@ impl RusticGuiApp {
             active_tab: AppTab::Dashboard,
             config,
             repo_health: HashMap::new(),
+            health_queue: VecDeque::new(),
+            health_in_flight: 0,
             selected_repo_id: None,
             opened_repo: None,
             repo_cache: HashMap::new(),
@@ -342,6 +350,7 @@ impl RusticGuiApp {
     }
 
     fn refresh_all_health(&mut self, cx: &mut Context<Self>) {
+        self.health_queue.clear();
         let repo_ids: Vec<String> = self
             .config
             .repositories
@@ -349,44 +358,67 @@ impl RusticGuiApp {
             .map(|r| r.id.clone())
             .collect();
         for id in repo_ids {
-            self.refresh_repo_health(id, cx);
+            self.repo_health
+                .insert(id.clone(), RepoHealthSummary::checking());
+            self.health_queue.push_back(id);
         }
+        cx.notify();
+        self.pump_health_queue(cx);
     }
 
     fn refresh_repo_health(&mut self, repo_id: String, cx: &mut Context<Self>) {
-        let Some(cfg) = self
-            .config
-            .repositories
-            .iter()
-            .find(|r| r.id == repo_id)
-            .cloned()
-        else {
+        if !self.config.repositories.iter().any(|r| r.id == repo_id) {
             return;
-        };
-
+        }
         self.repo_health
             .insert(repo_id.clone(), RepoHealthSummary::checking());
+        if !self.health_queue.iter().any(|q| q == &repo_id) {
+            self.health_queue.push_back(repo_id);
+        }
         cx.notify();
+        self.pump_health_queue(cx);
+    }
 
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let unindexed = open_repository_fast(&cfg, SharedProgress::new())?;
-                    unindexed.list_snapshots()
-                })
-                .await;
+    fn pump_health_queue(&mut self, cx: &mut Context<Self>) {
+        while self.health_in_flight < MAX_CONCURRENT_HEALTH_CHECKS {
+            let Some(repo_id) = self.health_queue.pop_front() else {
+                break;
+            };
+            let Some(cfg) = self
+                .config
+                .repositories
+                .iter()
+                .find(|r| r.id == repo_id)
+                .cloned()
+            else {
+                continue;
+            };
 
-            let _ = this.update(cx, |app, cx| {
-                let summary = match result {
-                    Ok(snaps) => RepoHealthSummary::from_snapshots(&snaps),
-                    Err(err) => RepoHealthSummary::failed(format!("{err:#}")),
-                };
-                app.repo_health.insert(repo_id, summary);
-                cx.notify();
-            });
-        })
-        .detach();
+            self.health_in_flight += 1;
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let unindexed = open_repository_fast(&cfg, SharedProgress::new())?;
+                        unindexed.list_snapshots()
+                    })
+                    .await;
+
+                let _ = this.update(cx, |app, cx| {
+                    app.health_in_flight = app.health_in_flight.saturating_sub(1);
+                    let summary = match result {
+                        Ok(snaps) => RepoHealthSummary::from_snapshots(&snaps),
+                        Err(err) => RepoHealthSummary::failed(format!("{err:#}")),
+                    };
+                    if app.config.repositories.iter().any(|r| r.id == repo_id) {
+                        app.repo_health.insert(repo_id, summary);
+                    }
+                    app.pump_health_queue(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     fn update_available_hosts(&mut self) {
@@ -1605,10 +1637,22 @@ impl RusticGuiApp {
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.repo_modal.is_some()
-            || self.active_tab != AppTab::Browser
-            || window.has_focused_input(cx)
-        {
+        if self.repo_modal.is_some() || self.active_tab != AppTab::Browser {
+            return;
+        }
+
+        // Ctrl+F focuses the active filter input even if focus is elsewhere.
+        if event.keystroke.modifiers.control && event.keystroke.key.eq_ignore_ascii_case("f") {
+            let target = if self.selected_snapshot_id.is_some() {
+                &self.file_filter_input
+            } else {
+                &self.snapshot_filter_input
+            };
+            target.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+
+        if window.has_focused_input(cx) {
             return;
         }
 
@@ -1752,6 +1796,7 @@ impl RusticGuiApp {
                                     .child(
                                         Button::new("tab-dashboard")
                                             .xsmall()
+                                            .icon(IconName::LayoutDashboard)
                                             .label("Dashboard")
                                             .when(self.active_tab == AppTab::Dashboard, |b| {
                                                 b.primary()
@@ -1767,6 +1812,7 @@ impl RusticGuiApp {
                                     .child(
                                         Button::new("tab-browser")
                                             .xsmall()
+                                            .icon(IconName::FolderOpen)
                                             .label("Browser")
                                             .when(self.active_tab == AppTab::Browser, |b| {
                                                 b.primary()
@@ -1860,6 +1906,7 @@ impl RusticGuiApp {
                                     Button::new("webdav-copy-url")
                                         .small()
                                         .ghost()
+                                        .icon(IconName::Copy)
                                         .label("Copy DAV")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1888,7 +1935,7 @@ impl RusticGuiApp {
                                         Button::new("webdav-start")
                                             .small()
                                             .ghost()
-                                            .icon(IconName::ExternalLink)
+                                            .icon(IconName::Globe)
                                             .label("WebDAV")
                                             .disabled(self.loading_message.is_some())
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1903,6 +1950,7 @@ impl RusticGuiApp {
                                     Button::new("refresh-repo")
                                         .small()
                                         .ghost()
+                                        .icon(IconName::Redo)
                                         .label("Refresh")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.connect_repository(repo_id.clone(), true, cx);
@@ -1927,7 +1975,8 @@ impl RusticGuiApp {
                                 Button::new("header-add-repo")
                                     .small()
                                     .primary()
-                                    .label("+ Add Location")
+                                    .icon(IconName::Plus)
+                                    .label("Add Location")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_repo_modal(None, window, cx);
                                     })),
@@ -1952,9 +2001,8 @@ impl RusticGuiApp {
         let repos = self.config.repositories.clone();
 
         v_flex()
-            .w(px(260.0))
-            .flex_shrink_0()
-            .h_full()
+            .size_full()
+            .min_w_0()
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(theme.border)
@@ -1992,6 +2040,11 @@ impl RusticGuiApp {
                             .p_4()
                             .items_center()
                             .child(
+                                Icon::new(IconName::FolderOpen)
+                                    .large()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(
                                 div()
                                     .text_sm()
                                     .text_color(theme.muted_foreground)
@@ -2001,7 +2054,8 @@ impl RusticGuiApp {
                                 Button::new("empty-add-repo")
                                     .small()
                                     .primary()
-                                    .label("+ Configure Location")
+                                    .icon(IconName::Plus)
+                                    .label("Configure Location")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_repo_modal(None, window, cx);
                                     })),
@@ -2126,9 +2180,8 @@ impl RusticGuiApp {
         let shown = self.filtered_snapshot_indices.len();
 
         v_flex()
-            .w(px(330.0))
-            .flex_shrink_0()
-            .h_full()
+            .size_full()
+            .min_w_0()
             .bg(theme.background)
             .border_r_1()
             .border_color(theme.border)
@@ -2331,6 +2384,7 @@ impl RusticGuiApp {
                                                                             .py(px(1.0))
                                                                             .rounded_sm()
                                                                             .bg(theme.secondary)
+                                                                            .font_family(MONO_FONT)
                                                                             .text_xs()
                                                                             .font_semibold()
                                                                             .text_color(
@@ -2344,6 +2398,7 @@ impl RusticGuiApp {
                                                                     .child(
                                                                         div()
                                                                             .flex_shrink_0()
+                                                                            .font_family(MONO_FONT)
                                                                             .text_xs()
                                                                             .text_color(
                                                                                 theme
@@ -2717,6 +2772,7 @@ impl RusticGuiApp {
                                                     .child(
                                                         div()
                                                             .w(px(95.0))
+                                                            .font_family(MONO_FONT)
                                                             .text_xs()
                                                             .text_right()
                                                             .text_color(theme.muted_foreground)
@@ -2726,6 +2782,7 @@ impl RusticGuiApp {
                                                         div()
                                                             .w(px(140.0))
                                                             .pl_4()
+                                                            .font_family(MONO_FONT)
                                                             .text_xs()
                                                             .text_color(theme.muted_foreground)
                                                             .child(entry.mtime_display.clone()),
@@ -2733,6 +2790,7 @@ impl RusticGuiApp {
                                                     .child(
                                                         div()
                                                             .w(px(95.0))
+                                                            .font_family(MONO_FONT)
                                                             .text_xs()
                                                             .text_color(theme.muted_foreground)
                                                             .child(entry.mode_display.clone()),
@@ -2760,6 +2818,7 @@ impl RusticGuiApp {
                         let is_regular_file = entry.kind == EntryKind::File;
                         let entry_open = entry.clone();
                         let entry_restore = entry.clone();
+                        let path_to_copy = entry.full_path.clone();
                         h_flex()
                             .justify_between()
                             .items_center()
@@ -2771,6 +2830,7 @@ impl RusticGuiApp {
                                     .gap_1()
                                     .child(
                                         div()
+                                            .font_family(MONO_FONT)
                                             .text_xs()
                                             .font_semibold()
                                             .text_color(theme.foreground)
@@ -2780,10 +2840,11 @@ impl RusticGuiApp {
                                     .child(
                                         h_flex()
                                             .gap_4()
+                                            .font_family(MONO_FONT)
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
                                             .child(format!(
-                                                "Size: {} ({} bytes)",
+                                                "Size: {} ({} B)",
                                                 format_bytes(entry.size),
                                                 entry.size
                                             ))
@@ -2792,12 +2853,27 @@ impl RusticGuiApp {
                                             .child(format!("Owner: {}:{}", entry.user, entry.group)),
                                     ),
                             )
-                            .when(is_regular_file, |el| {
-                                el.child(
-                                    h_flex()
-                                        .gap_2()
-                                        .flex_shrink_0()
-                                        .child(
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("copy-selected-path")
+                                            .small()
+                                            .ghost()
+                                            .icon(IconName::Copy)
+                                            .label("Copy Path")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    path_to_copy.clone(),
+                                                ));
+                                                this.status_message =
+                                                    format!("Copied path: {path_to_copy}");
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(is_regular_file, |el| {
+                                        el.child(
                                             Button::new("open-selected-file")
                                                 .small()
                                                 .ghost()
@@ -2821,9 +2897,9 @@ impl RusticGuiApp {
                                                         cx,
                                                     );
                                                 })),
-                                        ),
-                                )
-                            })
+                                        )
+                                    }),
+                            )
                             .into_any_element()
                     } else {
                         h_flex()
@@ -2921,6 +2997,7 @@ impl RusticGuiApp {
                                 Button::new("dash-refresh-all")
                                     .small()
                                     .ghost()
+                                    .icon(IconName::Redo)
                                     .label("Refresh All")
                                     .disabled(repos.is_empty())
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2931,7 +3008,8 @@ impl RusticGuiApp {
                                 Button::new("dash-add-loc")
                                     .small()
                                     .primary()
-                                    .label("+ Add Location")
+                                    .icon(IconName::Plus)
+                                    .label("Add Location")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_repo_modal(None, window, cx);
                                     })),
@@ -3045,16 +3123,28 @@ impl RusticGuiApp {
 
                         let repo_id_browse = repo.id.clone();
                         let repo_id_refresh = repo.id.clone();
+                        let repo_id_delete = repo.id.clone();
                         let repo_for_edit = repo.clone();
+                        let subtitle_for_copy = subtitle.clone();
+                        let host_pills: Vec<String> = health.hosts.iter().take(4).cloned().collect();
+                        let extra_hosts = health.hosts.len().saturating_sub(host_pills.len());
 
-                        v_flex()
-                            .w(px(370.0))
-                            .p_4()
-                            .gap_3()
+                        h_flex()
+                            .w(px(380.0))
                             .rounded_lg()
                             .bg(theme.sidebar)
                             .border_1()
                             .border_color(theme.border)
+                            .shadow_xs()
+                            .overflow_hidden()
+                            // Left color-coded health accent stripe
+                            .child(div().w(px(4.0)).h_full().flex_shrink_0().bg(dot_color))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p_4()
+                                    .gap_3()
                             // Card Title + Status Pill
                             .child(
                                 h_flex()
@@ -3113,14 +3203,73 @@ impl RusticGuiApp {
                                             ),
                                     ),
                             )
-                            // Subtitle
+                            // Subtitle + Copy Path button
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .truncate()
-                                    .child(subtitle),
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_family(MONO_FONT)
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .truncate()
+                                            .child(subtitle),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "dash-copy-{}",
+                                            repo.id
+                                        )))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Copy)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                subtitle_for_copy.clone(),
+                                            ));
+                                            this.status_message =
+                                                format!("Copied repository path: {subtitle_for_copy}");
+                                            cx.notify();
+                                        })),
+                                    ),
                             )
+                            // Host Pills
+                            .when(!host_pills.is_empty(), |el| {
+                                el.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .flex_wrap()
+                                        .children(host_pills.into_iter().map(|h| {
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded_sm()
+                                                .bg(theme.background)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .font_family(MONO_FONT)
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(h)
+                                        }))
+                                        .when(extra_hosts > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded_sm()
+                                                    .bg(theme.secondary)
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format!("+{extra_hosts}")),
+                                            )
+                                        }),
+                                )
+                            })
                             // Error detail if any
                             .when_some(health.error_detail.clone(), |el, err| {
                                 el.child(
@@ -3174,7 +3323,11 @@ impl RusticGuiApp {
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
                                             .child("Last snapshot")
-                                            .child(health.last_backup_time.clone()),
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT)
+                                                    .child(health.last_backup_time.clone()),
+                                            ),
                                     )
                                     .when_some(health.latest_delta_display.clone(), |el, delta| {
                                         el.child(
@@ -3248,7 +3401,7 @@ impl RusticGuiApp {
                                                 )))
                                                 .xsmall()
                                                 .ghost()
-                                                .label("Refresh")
+                                                .icon(IconName::Redo)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.refresh_repo_health(
                                                         repo_id_refresh.clone(),
@@ -3263,7 +3416,7 @@ impl RusticGuiApp {
                                                 )))
                                                 .xsmall()
                                                 .ghost()
-                                                .label("Edit")
+                                                .icon(IconName::Settings2)
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.open_repo_modal(
@@ -3273,6 +3426,21 @@ impl RusticGuiApp {
                                                         );
                                                     },
                                                 )),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "dash-del-{}",
+                                                    repo.id
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Delete)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.delete_repository(
+                                                        repo_id_delete.clone(),
+                                                        cx,
+                                                    );
+                                                })),
                                             ),
                                     )
                                     .child(
@@ -3293,6 +3461,7 @@ impl RusticGuiApp {
                                             );
                                         })),
                                     ),
+                            ),
                             )
                     }))
                     .into_any_element()
@@ -3579,13 +3748,30 @@ impl Render for RusticGuiApp {
             })
             .child(match self.active_tab {
                 AppTab::Dashboard => self.render_dashboard(cx).into_any_element(),
-                AppTab::Browser => h_flex()
+                AppTab::Browser => div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(self.render_locations_sidebar(cx))
-                    .child(self.render_snapshots_pane(cx))
-                    .child(self.render_browser_pane(cx))
+                    .child(
+                        h_resizable("browser-split-panes")
+                            .child(
+                                resizable_panel()
+                                    .size(px(250.0))
+                                    .size_range(px(180.0)..px(420.0))
+                                    .child(self.render_locations_sidebar(cx)),
+                            )
+                            .child(
+                                resizable_panel()
+                                    .size(px(340.0))
+                                    .size_range(px(240.0)..px(560.0))
+                                    .child(self.render_snapshots_pane(cx)),
+                            )
+                            .child(
+                                resizable_panel()
+                                    .size_range(px(360.0)..px(4000.0))
+                                    .child(self.render_browser_pane(cx)),
+                            ),
+                    )
                     .into_any_element(),
             })
             .when_some(self.repo_modal.clone(), |el, modal| {
@@ -3611,9 +3797,11 @@ fn render_kpi_card(
         .bg(bg)
         .border_1()
         .border_color(border)
+        .shadow_xs()
         .child(div().text_xs().text_color(muted).child(label.to_string()))
         .child(
             div()
+                .font_family(MONO_FONT)
                 .text_xl()
                 .font_semibold()
                 .text_color(value_color)
@@ -3641,6 +3829,7 @@ fn render_mini_metric(
         .child(div().text_xs().text_color(muted).child(label.to_string()))
         .child(
             div()
+                .font_family(MONO_FONT)
                 .text_sm()
                 .font_semibold()
                 .text_color(fg)
